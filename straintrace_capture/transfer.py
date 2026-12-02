@@ -472,7 +472,8 @@ def copy_experiment(experiment, output, *, attachments=(), expected_id=None, can
                 report("copying", item.path)
                 digest, kept = _copy_asset(
                     item, source, data, scratch / "file.part", abort,
-                    lambda offset: report("copying", item.path, offset), lambda: report("checking", item.path),
+                    lambda offset, _path=item.path: report("copying", _path, offset),
+                    lambda _path=item.path: report("checking", _path),
                 )
                 entries.append(_entry(item, digest))
                 reused += int(kept)

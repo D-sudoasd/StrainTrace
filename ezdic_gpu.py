@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import os
+import threading
 from typing import Any
 import warnings
 
@@ -21,6 +22,24 @@ _DEVICE_OVERRIDE: ContextVar[str | None] = ContextVar("ezdic_device_override", d
 
 _CPU_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
 _AUTO_TOKENS = frozenset({"", "1", "true", "yes", "on", "auto", "gpu"})
+_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_OPENCL_CACHE_MAX = 8
+_CUPY_CACHE_LOCK = threading.RLock()
+_OPENCL_CACHE_LOCK = threading.RLock()
+
+
+def _as_1d_f64(values: Any, name: str) -> np.ndarray:
+    arr = np.ascontiguousarray(values, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be a 1D array, got shape {arr.shape}")
+    return arr
+
+
+def _as_2d_f64(values: Any, name: str) -> np.ndarray:
+    arr = np.ascontiguousarray(values, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"{name} must be a 2D array, got shape {arr.shape}")
+    return arr
 
 
 @dataclass(frozen=True)
@@ -139,10 +158,7 @@ def select_opencl_device(
         try:
             devs = plat.get_devices(device_type=gpu_type) if gpu_type is not None else plat.get_devices()
         except Exception:
-            try:
-                devs = plat.get_devices()
-            except Exception:
-                continue
+            continue
         for d_idx, dev in enumerate(devs):
             fp64 = _device_supports_fp64(dev)
             if require_fp64 and not fp64:
@@ -537,7 +553,7 @@ KERNEL_FN void zncc_pois_prep_f64(
     double s_std = sqrt(svar);
     out_tmean[pid] = tmean;
     out_tss[pid] = tss;
-    out_status[pid] = (tpl_std <= 1e-8 || s_std <= 1e-8) ? 3 : 0;
+    out_status[pid] = (!is_fin_f64(tpl_std) || !is_fin_f64(s_std) || tpl_std <= 1e-8 || s_std <= 1e-8) ? 3 : 0;
 }
 
 // 1b) Evaluate all (pid, py, px) ZNCC cells in massively parallel 1D grid (zero barriers!)
@@ -606,8 +622,8 @@ KERNEL_FN void zncc_pois_cells_f64(
             p_ss += dp_v * dp_v;
         }
     }
-    double den = sqrt(tss * p_ss);
-    out_corr[gid] = (den > 1e-15) ? (float)(num / den) : 0.0f;
+    double den = sqrt(tss) * sqrt(p_ss);
+    out_corr[gid] = (is_fin_f64(den) && is_fin_f64(num) && den > 1e-15) ? (float)(num / den) : 0.0f;
 }
 
 // Helper: evaluate warped subset residual & cost for 1 POI thread
@@ -862,6 +878,10 @@ KERNEL_FN void batched_ic_refine_f64(
                 gss += dg * dg;
             }
             double gn = sqrt(gss);
+            if (!is_fin_f64(gn) || gn < 1e-8) {
+                stop_code = 4; // ill_conditioned_forward_hessian
+                break;
+            }
             double inv_gn = 1.0 / gn;
             double fsm[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
             for (int k = 0; k < M; ++k) {
@@ -1645,8 +1665,8 @@ KERNEL_FN void template_zncc_2d_f64(
             p_ss += dp_v * dp_v;
         }
     }
-    double den = sqrt(tpl_ss * p_ss);
-    out_corr[idx] = (den > 1e-15) ? (float)(num / den) : 0.0f;
+    double den = sqrt(tpl_ss) * sqrt(p_ss);
+    out_corr[idx] = (is_fin_f64(den) && is_fin_f64(num) && den > 1e-15) ? (float)(num / den) : 0.0f;
 }
 
 #ifndef __OPENCL_VERSION__
@@ -1655,7 +1675,7 @@ KERNEL_FN void template_zncc_2d_f64(
 """
 
 _CUPY_CACHE: dict[str, Any] = {}
-_OPENCL_CACHE: dict[tuple[int, int], tuple[Any, Any, dict[str, Any]]] = {}
+_OPENCL_CACHE: dict[tuple[int, int], tuple[Any, Any, dict[str, Any], threading.RLock]] = {}
 
 _STOP_REASON_MAP = {
     0: "refine_failed",
@@ -1683,44 +1703,51 @@ _STRAIN_REASON_MAP = {
 
 
 def _get_cupy_kernels() -> dict[str, Any]:
-    if "kernels" in _CUPY_CACHE:
-        return _CUPY_CACHE["kernels"]
-    import cupy as cp
+    with _CUPY_CACHE_LOCK:
+        cached = _CUPY_CACHE.get("kernels")
+        if cached is not None:
+            return cached
+        import cupy as cp
 
-    mod = cp.RawModule(code=_PORTABLE_DIC_KERNELS_SRC)
-    kernels = {
-        "zncc_prep": mod.get_function("zncc_pois_prep_f64"),
-        "zncc_cells": mod.get_function("zncc_pois_cells_f64"),
-        "ic_refine": mod.get_function("batched_ic_refine_f64"),
-        "template_zncc": mod.get_function("template_zncc_2d_f64"),
-    }
-    _CUPY_CACHE["kernels"] = kernels
-    return kernels
+        mod = cp.RawModule(code=_PORTABLE_DIC_KERNELS_SRC)
+        kernels = {
+            "zncc_prep": mod.get_function("zncc_pois_prep_f64"),
+            "zncc_cells": mod.get_function("zncc_pois_cells_f64"),
+            "ic_refine": mod.get_function("batched_ic_refine_f64"),
+            "template_zncc": mod.get_function("template_zncc_2d_f64"),
+        }
+        _CUPY_CACHE["kernels"] = kernels
+        return kernels
 
 
 def _get_opencl_kernels(plat_idx: int, dev_idx: int):
     key = (plat_idx, dev_idx)
-    if key in _OPENCL_CACHE:
-        return _OPENCL_CACHE[key]
-    import pyopencl as cl
+    with _OPENCL_CACHE_LOCK:
+        cached = _OPENCL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        import pyopencl as cl
 
-    plat = cl.get_platforms()[plat_idx]
-    dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
-    ctx = cl.Context([dev])
-    queue = cl.CommandQueue(ctx)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        prg = cl.Program(ctx, _PORTABLE_DIC_KERNELS_SRC).build()
-        kernels = {
-            "zncc_prep": cl.Kernel(prg, "zncc_pois_prep_f64"),
-            "zncc_cells": cl.Kernel(prg, "zncc_pois_cells_f64"),
-            "ic_refine": cl.Kernel(prg, "batched_ic_refine_f64"),
-            "local_strain": cl.Kernel(prg, "batched_local_strain_f64"),
-            "outliers": cl.Kernel(prg, "batched_displacement_outliers_f64"),
-            "template_zncc": cl.Kernel(prg, "template_zncc_2d_f64"),
-        }
-    _OPENCL_CACHE[key] = (ctx, queue, kernels)
-    return ctx, queue, kernels
+        plat = cl.get_platforms()[plat_idx]
+        dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
+        ctx = cl.Context([dev])
+        queue = cl.CommandQueue(ctx)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            prg = cl.Program(ctx, _PORTABLE_DIC_KERNELS_SRC).build()
+            kernels = {
+                "zncc_prep": cl.Kernel(prg, "zncc_pois_prep_f64"),
+                "zncc_cells": cl.Kernel(prg, "zncc_pois_cells_f64"),
+                "ic_refine": cl.Kernel(prg, "batched_ic_refine_f64"),
+                "local_strain": cl.Kernel(prg, "batched_local_strain_f64"),
+                "outliers": cl.Kernel(prg, "batched_displacement_outliers_f64"),
+                "template_zncc": cl.Kernel(prg, "template_zncc_2d_f64"),
+            }
+        if len(_OPENCL_CACHE) >= _OPENCL_CACHE_MAX:
+            _OPENCL_CACHE.pop(next(iter(_OPENCL_CACHE)))
+        entry = (ctx, queue, kernels, threading.RLock())
+        _OPENCL_CACHE[key] = entry
+        return entry
 
 
 def gpu_match_template_2d(
@@ -1730,19 +1757,21 @@ def gpu_match_template_2d(
     device: str | None = None,
 ) -> np.ndarray | None:
     """Compute 2D TM_CCOEFF_NORMED surface on discrete GPU for 1D ROI tracking."""
-    sh, sw = search_img.shape[:2]
-    th, tw = template.shape[:2]
-    if sh < th or sw < tw:
+    s_f64 = _as_2d_f64(search_img, "search_img")
+    t_f64 = _as_2d_f64(template, "template")
+    sh, sw = s_f64.shape
+    th, tw = t_f64.shape
+    if sh == 0 or sw == 0 or th == 0 or tw == 0 or sh < th or sw < tw:
+        return None
+    if not np.isfinite(s_f64).all() or not np.isfinite(t_f64).all():
         return None
     info = get_gpu_backend(device, require_fp64=True)
     if info.backend == "cpu":
         return None
 
-    s_f64 = np.ascontiguousarray(search_img, dtype=np.float64)
-    t_f64 = np.ascontiguousarray(template, dtype=np.float64)
     t_zero = np.ascontiguousarray(t_f64 - np.mean(t_f64), dtype=np.float64)
     t_ss = float(np.sum(t_zero * t_zero))
-    if t_ss <= 1e-18:
+    if not np.isfinite(t_ss) or t_ss <= 1e-18:
         return None
     ch = sh - th + 1
     cw = sw - tw + 1
@@ -1764,6 +1793,8 @@ def gpu_match_template_2d(
                 (d_s, np.int32(sh), np.int32(sw), d_t, np.int32(th), np.int32(tw), np.float64(t_ss), d_out),
             )
             return cp.asnumpy(d_out)
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -1771,29 +1802,32 @@ def gpu_match_template_2d(
         try:
             import pyopencl as cl
 
-            ctx, queue, kernels = _get_opencl_kernels(info.platform_index, info.device_index)
+            ctx, queue, kernels, cl_lock = _get_opencl_kernels(info.platform_index, info.device_index)
             mf = cl.mem_flags
             out = np.empty((ch, cw), dtype=np.float32)
-            d_s = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=s_f64)
-            d_t = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=t_zero)
-            d_out = cl.Buffer(ctx, mf.WRITE_ONLY, out.nbytes)
-            block = 128
-            gsize = ((total + block - 1) // block) * block
-            kernels["template_zncc"](
-                queue,
-                (gsize,),
-                (block,),
-                d_s,
-                np.int32(sh),
-                np.int32(sw),
-                d_t,
-                np.int32(th),
-                np.int32(tw),
-                np.float64(t_ss),
-                d_out,
-            )
-            cl.enqueue_copy(queue, out, d_out).wait()
+            with cl_lock:
+                d_s = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=s_f64)
+                d_t = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=t_zero)
+                d_out = cl.Buffer(ctx, mf.WRITE_ONLY, out.nbytes)
+                block = 128
+                gsize = ((total + block - 1) // block) * block
+                kernels["template_zncc"](
+                    queue,
+                    (gsize,),
+                    (block,),
+                    d_s,
+                    np.int32(sh),
+                    np.int32(sw),
+                    d_t,
+                    np.int32(th),
+                    np.int32(tw),
+                    np.float64(t_ss),
+                    d_out,
+                )
+                cl.enqueue_copy(queue, out, d_out).wait()
             return out
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
     return None
@@ -1812,28 +1846,46 @@ def batched_integer_cc_guess_gpu(
     device: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Compute batched ZNCC correlation maps across POIs on GPU (CuPy or OpenCL)."""
-    n_pois = int(xs.size)
-    if n_pois < 4:
+    ref_c = _as_2d_f64(reference, "reference")
+    def_c = _as_2d_f64(deformed, "deformed")
+    if ref_c.shape != def_c.shape:
+        raise ValueError(f"reference {ref_c.shape} and deformed {def_c.shape} shapes differ")
+    xs_c = _as_1d_f64(xs, "xs")
+    ys_c = _as_1d_f64(ys, "ys")
+    iu_c = _as_1d_f64(initial_us, "initial_us")
+    iv_c = _as_1d_f64(initial_vs, "initial_vs")
+    if not (xs_c.size == ys_c.size == iu_c.size == iv_c.size):
+        raise ValueError("xs, ys, initial_us, and initial_vs must have matching lengths")
+    subset_i = int(subset_size)
+    if subset_i < 3 or (subset_i % 2) == 0:
+        raise ValueError(f"subset_size must be an odd integer >= 3, got {subset_size!r}")
+
+    n_pois = int(xs_c.size)
+    H, W = ref_c.shape
+    if n_pois < 4 or H == 0 or W == 0:
         return None
     info = get_gpu_backend(device, require_fp64=True)
     if info.backend == "cpu":
         return None
 
-    ref_c = np.ascontiguousarray(reference, dtype=np.float64)
-    def_c = np.ascontiguousarray(deformed, dtype=np.float64)
-    H, W = ref_c.shape[:2]
-    half = subset_size // 2
+    half = subset_i // 2
     radius = max(1, int(search_radius))
 
-    ix_arr = np.rint(xs).astype(np.int32)
-    iy_arr = np.rint(ys).astype(np.int32)
-    sx1_arr = np.maximum(0, np.floor(ix_arr - half + initial_us - radius).astype(np.int32))
-    sy1_arr = np.maximum(0, np.floor(iy_arr - half + initial_vs - radius).astype(np.int32))
-    sx2_arr = np.minimum(W, np.ceil(ix_arr + half + 1 + initial_us + radius).astype(np.int32))
-    sy2_arr = np.minimum(H, np.ceil(iy_arr + half + 1 + initial_vs + radius).astype(np.int32))
+    finite_poi = np.isfinite(xs_c) & np.isfinite(ys_c) & np.isfinite(iu_c) & np.isfinite(iv_c)
+    safe_x = np.where(finite_poi, xs_c, -float(subset_i))
+    safe_y = np.where(finite_poi, ys_c, -float(subset_i))
+    safe_iu = np.where(finite_poi, iu_c, 0.0)
+    safe_iv = np.where(finite_poi, iv_c, 0.0)
 
-    ch_arr = np.maximum(0, (sy2_arr - sy1_arr) - subset_size + 1)
-    cw_arr = np.maximum(0, (sx2_arr - sx1_arr) - subset_size + 1)
+    ix_arr = np.rint(safe_x).astype(np.int32)
+    iy_arr = np.rint(safe_y).astype(np.int32)
+    sx1_arr = np.where(finite_poi, np.maximum(0, np.floor(ix_arr - half + safe_iu - radius).astype(np.int32)), 0).astype(np.int32)
+    sy1_arr = np.where(finite_poi, np.maximum(0, np.floor(iy_arr - half + safe_iv - radius).astype(np.int32)), 0).astype(np.int32)
+    sx2_arr = np.where(finite_poi, np.minimum(W, np.ceil(ix_arr + half + 1 + safe_iu + radius).astype(np.int32)), 0).astype(np.int32)
+    sy2_arr = np.where(finite_poi, np.minimum(H, np.ceil(iy_arr + half + 1 + safe_iv + radius).astype(np.int32)), 0).astype(np.int32)
+
+    ch_arr = np.maximum(0, (sy2_arr - sy1_arr) - subset_i + 1)
+    cw_arr = np.maximum(0, (sx2_arr - sx1_arr) - subset_i + 1)
     max_ch = max(1, int(np.max(ch_arr)))
     max_cw = max(1, int(np.max(cw_arr)))
     max_cells = max_ch * max_cw
@@ -1876,7 +1928,7 @@ def batched_integer_cc_guess_gpu(
                             d_def,
                             np.int32(H),
                             np.int32(W),
-                            np.int32(subset_size),
+                            np.int32(subset_i),
                             d_ix,
                             d_iy,
                             d_sx1,
@@ -1898,7 +1950,7 @@ def batched_integer_cc_guess_gpu(
                             d_ref,
                             d_def,
                             np.int32(W),
-                            np.int32(subset_size),
+                            np.int32(subset_i),
                             d_ix,
                             d_iy,
                             d_sx1,
@@ -1924,6 +1976,8 @@ def batched_integer_cc_guess_gpu(
                     cur_batch = max(32, cur_batch // 2)
             shapes = np.column_stack([ch_arr, cw_arr])
             return status_all, corr_all, sx1_arr, sy1_arr, shapes
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -1931,76 +1985,79 @@ def batched_integer_cc_guess_gpu(
         try:
             import pyopencl as cl
 
-            ctx, queue, ks = _get_opencl_kernels(info.platform_index, info.device_index)
+            ctx, queue, ks, cl_lock = _get_opencl_kernels(info.platform_index, info.device_index)
             mf = cl.mem_flags
-            d_ref = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ref_c)
-            d_def = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=def_c)
-            for pos in range(0, n_pois, batch_sz):
-                end = min(n_pois, pos + batch_sz)
-                m = end - pos
-                s_chunk = np.empty(m, dtype=np.int32)
-                c_chunk = np.empty((m, max_ch, max_cw), dtype=np.float32)
-                d_ix = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(ix_arr[pos:end]))
-                d_iy = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(iy_arr[pos:end]))
-                d_sx1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(sx1_arr[pos:end]))
-                d_sy1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(sy1_arr[pos:end]))
-                d_sx2 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(sx2_arr[pos:end]))
-                d_sy2 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(sy2_arr[pos:end]))
-                d_stat = cl.Buffer(ctx, mf.READ_WRITE, s_chunk.nbytes)
-                d_tm = cl.Buffer(ctx, mf.READ_WRITE, m * 8)
-                d_ts = cl.Buffer(ctx, mf.READ_WRITE, m * 8)
-                d_corr = cl.Buffer(ctx, mf.WRITE_ONLY, c_chunk.nbytes)
-                b1 = 64
-                ks["zncc_prep"](
-                    queue,
-                    (((m + b1 - 1) // b1) * b1,),
-                    (b1,),
-                    d_ref,
-                    d_def,
-                    np.int32(H),
-                    np.int32(W),
-                    np.int32(subset_size),
-                    d_ix,
-                    d_iy,
-                    d_sx1,
-                    d_sy1,
-                    d_sx2,
-                    d_sy2,
-                    np.int32(m),
-                    d_stat,
-                    d_tm,
-                    d_ts,
-                )
-                tot_c = m * max_cells
-                b2 = 128
-                ks["zncc_cells"](
-                    queue,
-                    (((tot_c + b2 - 1) // b2) * b2,),
-                    (b2,),
-                    d_ref,
-                    d_def,
-                    np.int32(W),
-                    np.int32(subset_size),
-                    d_ix,
-                    d_iy,
-                    d_sx1,
-                    d_sy1,
-                    d_sx2,
-                    d_sy2,
-                    d_stat,
-                    d_tm,
-                    d_ts,
-                    np.int32(m),
-                    np.int32(max_ch),
-                    np.int32(max_cw),
-                    d_corr,
-                )
-                cl.enqueue_copy(queue, s_chunk, d_stat)
-                cl.enqueue_copy(queue, c_chunk, d_corr).wait()
-                status_all[pos:end] = s_chunk
-                corr_all[pos:end] = c_chunk
+            with cl_lock:
+                d_ref = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ref_c)
+                d_def = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=def_c)
+                for pos in range(0, n_pois, batch_sz):
+                    end = min(n_pois, pos + batch_sz)
+                    m = end - pos
+                    s_chunk = np.empty(m, dtype=np.int32)
+                    c_chunk = np.empty((m, max_ch, max_cw), dtype=np.float32)
+                    d_ix = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(ix_arr[pos:end]))
+                    d_iy = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(iy_arr[pos:end]))
+                    d_sx1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(sx1_arr[pos:end]))
+                    d_sy1 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(sy1_arr[pos:end]))
+                    d_sx2 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(sx2_arr[pos:end]))
+                    d_sy2 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(sy2_arr[pos:end]))
+                    d_stat = cl.Buffer(ctx, mf.READ_WRITE, s_chunk.nbytes)
+                    d_tm = cl.Buffer(ctx, mf.READ_WRITE, m * 8)
+                    d_ts = cl.Buffer(ctx, mf.READ_WRITE, m * 8)
+                    d_corr = cl.Buffer(ctx, mf.WRITE_ONLY, c_chunk.nbytes)
+                    b1 = 64
+                    ks["zncc_prep"](
+                        queue,
+                        (((m + b1 - 1) // b1) * b1,),
+                        (b1,),
+                        d_ref,
+                        d_def,
+                        np.int32(H),
+                        np.int32(W),
+                        np.int32(subset_i),
+                        d_ix,
+                        d_iy,
+                        d_sx1,
+                        d_sy1,
+                        d_sx2,
+                        d_sy2,
+                        np.int32(m),
+                        d_stat,
+                        d_tm,
+                        d_ts,
+                    )
+                    tot_c = m * max_cells
+                    b2 = 128
+                    ks["zncc_cells"](
+                        queue,
+                        (((tot_c + b2 - 1) // b2) * b2,),
+                        (b2,),
+                        d_ref,
+                        d_def,
+                        np.int32(W),
+                        np.int32(subset_i),
+                        d_ix,
+                        d_iy,
+                        d_sx1,
+                        d_sy1,
+                        d_sx2,
+                        d_sy2,
+                        d_stat,
+                        d_tm,
+                        d_ts,
+                        np.int32(m),
+                        np.int32(max_ch),
+                        np.int32(max_cw),
+                        d_corr,
+                    )
+                    cl.enqueue_copy(queue, s_chunk, d_stat)
+                    cl.enqueue_copy(queue, c_chunk, d_corr).wait()
+                    status_all[pos:end] = s_chunk
+                    corr_all[pos:end] = c_chunk
             shapes = np.column_stack([ch_arr, cw_arr])
             return status_all, corr_all, sx1_arr, sy1_arr, shapes
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
     return None
@@ -2019,22 +2076,46 @@ def batched_refine_subsets_ic_gpu(
     device: str | None = None,
 ) -> list[dict[str, Any] | None] | None:
     """Run batched IC-GN / IC-LM with quintic B-splines across POIs on GPU."""
-    n_pois = int(xs.size)
-    if n_pois < 4:
+    if not isinstance(prepared, dict):
+        raise TypeError("prepared must be a dict")
+    for req_key in ("reference", "fx", "fy", "coefficients"):
+        if req_key not in prepared:
+            raise KeyError(f"prepared missing required key {req_key!r}")
+    f_img = _as_2d_f64(prepared["reference"], "prepared['reference']")
+    fx_img = _as_2d_f64(prepared["fx"], "prepared['fx']")
+    fy_img = _as_2d_f64(prepared["fy"], "prepared['fy']")
+    def_coeffs = _as_2d_f64(prepared["coefficients"], "prepared['coefficients']")
+    if not (f_img.shape == fx_img.shape == fy_img.shape == def_coeffs.shape):
+        raise ValueError("prepared image arrays must have identical 2D shapes")
+    xs_c = _as_1d_f64(xs, "xs")
+    ys_c = _as_1d_f64(ys, "ys")
+    if xs_c.size != ys_c.size:
+        raise ValueError(f"xs ({xs_c.size}) and ys ({ys_c.size}) lengths differ")
+    subset_i = int(subset_size)
+    if subset_i < 3 or (subset_i % 2) == 0:
+        raise ValueError(f"subset_size must be an odd integer >= 3, got {subset_size!r}")
+    max_iter_i = int(max_iter)
+    if max_iter_i < 1:
+        raise ValueError(f"max_iter must be >= 1, got {max_iter!r}")
+    tol_f = float(tol)
+    if not np.isfinite(tol_f) or tol_f <= 0.0:
+        raise ValueError(f"tol must be positive and finite, got {tol!r}")
+    method_u = str(method).upper()
+    if method_u not in {"GN", "LM"}:
+        raise ValueError(f"method must be 'GN' or 'LM', got {method!r}")
+
+    n_pois = int(xs_c.size)
+    p0_arr = np.ascontiguousarray(p0_array, dtype=np.float64)
+    if p0_arr.shape != (n_pois, 6):
+        raise ValueError(f"p0_array must have shape ({n_pois}, 6), got {p0_arr.shape}")
+    H, W = def_coeffs.shape
+    if n_pois < 4 or H == 0 or W == 0:
         return None
     info = get_gpu_backend(device, require_fp64=True)
     if info.backend == "cpu":
         return None
 
-    f_img = np.ascontiguousarray(prepared["reference"], dtype=np.float64)
-    fx_img = np.ascontiguousarray(prepared["fx"], dtype=np.float64)
-    fy_img = np.ascontiguousarray(prepared["fy"], dtype=np.float64)
-    def_coeffs = np.ascontiguousarray(prepared["coefficients"], dtype=np.float64)
-    H, W = def_coeffs.shape[:2]
-
-    xs_c = np.ascontiguousarray(xs, dtype=np.float64)
-    ys_c = np.ascontiguousarray(ys, dtype=np.float64)
-    p0_c = np.ascontiguousarray(p0_array, dtype=np.float64).reshape(n_pois, 6)
+    p0_c = p0_arr
 
     need_ref_spline = bool(np.any((xs_c != np.rint(xs_c)) | (ys_c != np.rint(ys_c))))
     if need_ref_spline:
@@ -2046,10 +2127,10 @@ def batched_refine_subsets_ic_gpu(
     else:
         ref_coeffs = f_img
 
-    M = subset_size * subset_size
+    M = subset_i * subset_i
     bytes_per_poi = 9 * M * 8 + 256
     batch_sz = estimate_poi_batch_size(bytes_per_poi, device=device, min_batch=32, max_batch=16384)
-    is_lm = 1 if str(method).upper() == "LM" else 0
+    is_lm = 1 if method_u == "LM" else 0
 
     out_valid = np.zeros(n_pois, dtype=np.int32)
     out_p = np.empty((n_pois, 6), dtype=np.float64)
@@ -2093,10 +2174,10 @@ def batched_refine_subsets_ic_gpu(
                             d_dc,
                             np.int32(H),
                             np.int32(W),
-                            np.int32(subset_size),
+                            np.int32(subset_i),
                             np.int32(is_lm),
-                            np.int32(max_iter),
-                            np.float64(tol),
+                            np.int32(max_iter_i),
+                            np.float64(tol_f),
                             d_x,
                             d_y,
                             d_p0,
@@ -2118,70 +2199,75 @@ def batched_refine_subsets_ic_gpu(
                     if cur_batch <= 16:
                         raise
                     cur_batch = max(16, cur_batch // 2)
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             return None
     elif info.backend == "opencl" and info.platform_index is not None and info.device_index is not None:
         try:
             import pyopencl as cl
 
-            ctx, queue, kernels = _get_opencl_kernels(info.platform_index, info.device_index)
+            ctx, queue, kernels, cl_lock = _get_opencl_kernels(info.platform_index, info.device_index)
             mf = cl.mem_flags
-            d_f = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=f_img)
-            d_fx = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=fx_img)
-            d_fy = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=fy_img)
-            d_rc = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ref_coeffs) if need_ref_spline else d_f
-            d_dc = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=def_coeffs)
+            with cl_lock:
+                d_f = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=f_img)
+                d_fx = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=fx_img)
+                d_fy = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=fy_img)
+                d_rc = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ref_coeffs) if need_ref_spline else d_f
+                d_dc = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=def_coeffs)
 
-            for pos in range(0, n_pois, batch_sz):
-                end = min(n_pois, pos + batch_sz)
-                m = end - pos
-                v_chunk = np.zeros(m, dtype=np.int32)
-                p_chunk = np.empty((m, 6), dtype=np.float64)
-                m_chunk = np.empty((m, 4), dtype=np.float64)
-                i_chunk = np.empty((m, 3), dtype=np.int32)
+                for pos in range(0, n_pois, batch_sz):
+                    end = min(n_pois, pos + batch_sz)
+                    m = end - pos
+                    v_chunk = np.zeros(m, dtype=np.int32)
+                    p_chunk = np.empty((m, 6), dtype=np.float64)
+                    m_chunk = np.empty((m, 4), dtype=np.float64)
+                    i_chunk = np.empty((m, 3), dtype=np.int32)
 
-                d_x = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(xs_c[pos:end]))
-                d_y = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(ys_c[pos:end]))
-                d_p0 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(p0_c[pos:end]))
-                d_ws = cl.Buffer(ctx, mf.READ_WRITE, m * 9 * M * 8)
-                d_val = cl.Buffer(ctx, mf.WRITE_ONLY, v_chunk.nbytes)
-                d_p = cl.Buffer(ctx, mf.WRITE_ONLY, p_chunk.nbytes)
-                d_met = cl.Buffer(ctx, mf.WRITE_ONLY, m_chunk.nbytes)
-                d_int = cl.Buffer(ctx, mf.WRITE_ONLY, i_chunk.nbytes)
-                block = 64
-                kernels["ic_refine"](
-                    queue,
-                    (((m + block - 1) // block) * block,),
-                    (block,),
-                    d_f,
-                    d_fx,
-                    d_fy,
-                    d_rc,
-                    d_dc,
-                    np.int32(H),
-                    np.int32(W),
-                    np.int32(subset_size),
-                    np.int32(is_lm),
-                    np.int32(max_iter),
-                    np.float64(tol),
-                    d_x,
-                    d_y,
-                    d_p0,
-                    np.int32(m),
-                    d_ws,
-                    d_val,
-                    d_p,
-                    d_met,
-                    d_int,
-                )
-                cl.enqueue_copy(queue, v_chunk, d_val)
-                cl.enqueue_copy(queue, p_chunk, d_p)
-                cl.enqueue_copy(queue, m_chunk, d_met)
-                cl.enqueue_copy(queue, i_chunk, d_int).wait()
-                out_valid[pos:end] = v_chunk
-                out_p[pos:end] = p_chunk
-                out_metrics[pos:end] = m_chunk
-                out_ints[pos:end] = i_chunk
+                    d_x = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(xs_c[pos:end]))
+                    d_y = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(ys_c[pos:end]))
+                    d_p0 = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(p0_c[pos:end]))
+                    d_ws = cl.Buffer(ctx, mf.READ_WRITE, m * 9 * M * 8)
+                    d_val = cl.Buffer(ctx, mf.WRITE_ONLY, v_chunk.nbytes)
+                    d_p = cl.Buffer(ctx, mf.WRITE_ONLY, p_chunk.nbytes)
+                    d_met = cl.Buffer(ctx, mf.WRITE_ONLY, m_chunk.nbytes)
+                    d_int = cl.Buffer(ctx, mf.WRITE_ONLY, i_chunk.nbytes)
+                    block = 64
+                    kernels["ic_refine"](
+                        queue,
+                        (((m + block - 1) // block) * block,),
+                        (block,),
+                        d_f,
+                        d_fx,
+                        d_fy,
+                        d_rc,
+                        d_dc,
+                        np.int32(H),
+                        np.int32(W),
+                        np.int32(subset_i),
+                        np.int32(is_lm),
+                        np.int32(max_iter_i),
+                        np.float64(tol_f),
+                        d_x,
+                        d_y,
+                        d_p0,
+                        np.int32(m),
+                        d_ws,
+                        d_val,
+                        d_p,
+                        d_met,
+                        d_int,
+                    )
+                    cl.enqueue_copy(queue, v_chunk, d_val)
+                    cl.enqueue_copy(queue, p_chunk, d_p)
+                    cl.enqueue_copy(queue, m_chunk, d_met)
+                    cl.enqueue_copy(queue, i_chunk, d_int).wait()
+                    out_valid[pos:end] = v_chunk
+                    out_p[pos:end] = p_chunk
+                    out_metrics[pos:end] = m_chunk
+                    out_ints[pos:end] = i_chunk
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             return None
     else:
@@ -2227,23 +2313,34 @@ def batched_compute_strain_fields_gpu(
     device: str | None = None,
 ) -> dict[str, Any] | None:
     """Compute local polynomial virtual strain gauge across POI grid on GPU."""
-    ny, nx = X.shape
+    Xc = _as_2d_f64(X, "X")
+    Yc = _as_2d_f64(Y, "Y")
+    Uc = _as_2d_f64(U, "U")
+    Vc = _as_2d_f64(V, "V")
+    if not (Xc.shape == Yc.shape == Uc.shape == Vc.shape):
+        raise ValueError("X, Y, U, and V must have identical 2D shapes")
+    win_i = int(win)
+    if win_i < 1 or (win_i % 2) == 0:
+        raise ValueError(f"win must be a positive odd integer, got {win!r}")
+    deg_i = int(degree)
+    if deg_i not in {1, 2}:
+        raise ValueError(f"degree must be 1 or 2, got {degree!r}")
+    max_cond_f = float(max_condition_number)
+    if not np.isfinite(max_cond_f) or max_cond_f <= 0.0:
+        raise ValueError(f"max_condition_number must be positive and finite, got {max_condition_number!r}")
+
+    ny, nx = Xc.shape
     total = ny * nx
-    if total < 9 or win > 7:
+    if total < 9 or win_i > 7:
         return None
     pref = resolve_device_preference(device)
     if pref == "cpu":
         return None
 
     # Prefer discrete OpenCL fused C kernel for local strain (zero NVRTC stack pressure,
-    # runs natively on RTX 5060 Ti in both .venv and py -3.12), with CuPy tensor fallback
-    # when only CuPy is installed.
+    # runs natively on RTX 5060 Ti in both .venv and py -3.12).
     cl_sel = select_opencl_device(require_fp64=True) if pref in {"auto", "opencl", "cupy"} else None
-    Xc = np.ascontiguousarray(X, dtype=np.float64)
-    Yc = np.ascontiguousarray(Y, dtype=np.float64)
-    Uc = np.ascontiguousarray(U, dtype=np.float64)
-    Vc = np.ascontiguousarray(V, dtype=np.float64)
-    half = win // 2
+    half = win_i // 2
 
     out_f = np.empty((total, 17), dtype=np.float64)
     out_i = np.empty((total, 4), dtype=np.int32)
@@ -2253,35 +2350,38 @@ def batched_compute_strain_fields_gpu(
         try:
             import pyopencl as cl
 
-            ctx, queue, kernels = _get_opencl_kernels(p_idx, d_idx)
+            ctx, queue, kernels, cl_lock = _get_opencl_kernels(p_idx, d_idx)
             mf = cl.mem_flags
-            d_X = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Xc)
-            d_Y = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Yc)
-            d_U = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Uc)
-            d_V = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Vc)
-            d_f = cl.Buffer(ctx, mf.WRITE_ONLY, out_f.nbytes)
-            d_i = cl.Buffer(ctx, mf.WRITE_ONLY, out_i.nbytes)
-            block = 64
-            gsize = ((total + block - 1) // block) * block
-            kernels["local_strain"](
-                queue,
-                (gsize,),
-                (block,),
-                d_X,
-                d_Y,
-                d_U,
-                d_V,
-                np.int32(ny),
-                np.int32(nx),
-                np.int32(half),
-                np.int32(degree),
-                np.int32(1 if robust else 0),
-                np.float64(max_condition_number),
-                d_f,
-                d_i,
-            )
-            cl.enqueue_copy(queue, out_f, d_f)
-            cl.enqueue_copy(queue, out_i, d_i).wait()
+            with cl_lock:
+                d_X = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Xc)
+                d_Y = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Yc)
+                d_U = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Uc)
+                d_V = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Vc)
+                d_f = cl.Buffer(ctx, mf.WRITE_ONLY, out_f.nbytes)
+                d_i = cl.Buffer(ctx, mf.WRITE_ONLY, out_i.nbytes)
+                block = 64
+                gsize = ((total + block - 1) // block) * block
+                kernels["local_strain"](
+                    queue,
+                    (gsize,),
+                    (block,),
+                    d_X,
+                    d_Y,
+                    d_U,
+                    d_V,
+                    np.int32(ny),
+                    np.int32(nx),
+                    np.int32(half),
+                    np.int32(deg_i),
+                    np.int32(1 if robust else 0),
+                    np.float64(max_cond_f),
+                    d_f,
+                    d_i,
+                )
+                cl.enqueue_copy(queue, out_f, d_f)
+                cl.enqueue_copy(queue, out_i, d_i).wait()
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             return None
     else:
@@ -2309,7 +2409,7 @@ def batched_compute_strain_fields_gpu(
         "dvdy": f_grid[:, :, 9].copy(),
         "U": U,
         "V": V,
-        "window": win,
+        "window": win_i,
         "strain_valid": i_grid[:, :, 0].astype(bool),
         "fit_condition_number": fit_cond,
         "strain_fit_condition_number": fit_cond,
@@ -2319,7 +2419,7 @@ def batched_compute_strain_fields_gpu(
         "fit_effective_count": f_grid[:, :, 12].copy(),
         "fit_degree": i_grid[:, :, 2].copy(),
         "gradient_standard_error": f_grid[:, :, 13:17].copy(),
-        "degree": int(degree),
+        "degree": deg_i,
         "robust": bool(robust),
         "strain_invalid_reason": reasons,
     }
@@ -2335,9 +2435,19 @@ def batched_displacement_outliers_gpu(
     device: str | None = None,
 ) -> np.ndarray | None:
     """Leave-one-out local quadratic Huber-IRLS outlier filter on GPU."""
-    ny, nx = U.shape
+    Xc = _as_2d_f64(X, "X")
+    Yc = _as_2d_f64(Y, "Y")
+    Uc = _as_2d_f64(U, "U")
+    Vc = _as_2d_f64(V, "V")
+    if not (Xc.shape == Yc.shape == Uc.shape == Vc.shape):
+        raise ValueError("X, Y, U, and V must have identical 2D shapes")
+    thr_f = float(threshold_px)
+    if np.isnan(thr_f) or thr_f < 0.0:
+        raise ValueError(f"threshold_px must be nonnegative and not NaN, got {threshold_px!r}")
+
+    ny, nx = Uc.shape
     total = ny * nx
-    if total < 25 or not threshold_px:
+    if total < 25 or thr_f == 0.0:
         return None
     pref = resolve_device_preference(device)
     if pref == "cpu":
@@ -2349,34 +2459,33 @@ def batched_displacement_outliers_gpu(
     try:
         import pyopencl as cl
 
-        ctx, queue, kernels = _get_opencl_kernels(p_idx, d_idx)
+        ctx, queue, kernels, cl_lock = _get_opencl_kernels(p_idx, d_idx)
         mf = cl.mem_flags
-        Xc = np.ascontiguousarray(X, dtype=np.float64)
-        Yc = np.ascontiguousarray(Y, dtype=np.float64)
-        Uc = np.ascontiguousarray(U, dtype=np.float64)
-        Vc = np.ascontiguousarray(V, dtype=np.float64)
         out = np.zeros(total, dtype=np.int32)
-        d_X = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Xc)
-        d_Y = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Yc)
-        d_U = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Uc)
-        d_V = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Vc)
-        d_out = cl.Buffer(ctx, mf.WRITE_ONLY, out.nbytes)
-        block = 64
-        gsize = ((total + block - 1) // block) * block
-        kernels["outliers"](
-            queue,
-            (gsize,),
-            (block,),
-            d_X,
-            d_Y,
-            d_U,
-            d_V,
-            np.int32(ny),
-            np.int32(nx),
-            np.float64(threshold_px),
-            d_out,
-        )
-        cl.enqueue_copy(queue, out, d_out).wait()
+        with cl_lock:
+            d_X = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Xc)
+            d_Y = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Yc)
+            d_U = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Uc)
+            d_V = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=Vc)
+            d_out = cl.Buffer(ctx, mf.WRITE_ONLY, out.nbytes)
+            block = 64
+            gsize = ((total + block - 1) // block) * block
+            kernels["outliers"](
+                queue,
+                (gsize,),
+                (block,),
+                d_X,
+                d_Y,
+                d_U,
+                d_V,
+                np.int32(ny),
+                np.int32(nx),
+                np.float64(thr_f),
+                d_out,
+            )
+            cl.enqueue_copy(queue, out, d_out).wait()
         return out.reshape(ny, nx).astype(bool)
+    except _VALIDATION_ERRORS:
+        raise
     except Exception:
         return None

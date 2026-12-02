@@ -557,7 +557,7 @@ def run(
                         raise AgentError("FRAME_DIMENSION_MISMATCH", f"shape {deformed.shape} differs from reference {reference.shape}", path=record["path"])
                     last_progress = 0
 
-                    def dic_progress(done: int, total: int) -> None:
+                    def dic_progress(done: int, total: int, _native=native, _position=position) -> None:
                         nonlocal last_progress
                         if cancel_file.exists():
                             raise _RunCancelled("cancel requested during DIC frame")
@@ -565,7 +565,7 @@ def run(
                         if done == total or done - last_progress >= interval:
                             last_progress = done
                             _write_progress(run_root, {
-                                "event": "dic_progress", "native_frame": native, "position": position,
+                                "event": "dic_progress", "native_frame": _native, "position": _position,
                                 "total_frames": len(records), "points_done": int(done), "points_total": int(total),
                                 "fraction": float(done / total) if total else 1.0,
                             }, progress)
