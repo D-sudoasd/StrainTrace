@@ -34,6 +34,21 @@ import pandas as pd
 from PIL import Image
 from scipy import ndimage
 
+try:
+    import ezdic_gpu as _ezdic_gpu
+except ImportError:  # pragma: no cover - standalone single-file bundle fallback
+    _ezdic_gpu = None
+
+
+@contextmanager
+def _noop_device_context(_device=None):
+    yield
+
+
+device_context = _ezdic_gpu.device_context if _ezdic_gpu is not None else _noop_device_context
+get_gpu_backend = _ezdic_gpu.get_gpu_backend if _ezdic_gpu is not None else (lambda *_a, **_kw: None)
+resolve_device_preference = _ezdic_gpu.resolve_device_preference if _ezdic_gpu is not None else (lambda *_a, **_kw: "cpu")
+
 APP_NAME = "ezDIC"
 APP_VERSION = "0.1.4"
 ORIGIN_OPJU_FILENAME = "ezDIC_results.opju"
@@ -1734,6 +1749,7 @@ def _match_template_candidate_diagnostic(
     *,
     peak_margin_min=None,
     peak_ratio_min=None,
+    device=None,
 ):
     if peak_margin_min is None:
         peak_margin_min = DEFAULT_PEAK_MARGIN_MIN
@@ -1765,7 +1781,11 @@ def _match_template_candidate_diagnostic(
     if not has_nonzero_variance(template) or not has_nonzero_variance(search_img):
         return _empty_template_match_result(last_rect, "ZERO_VARIANCE")
 
-    corr = cv2.matchTemplate(search_img, template, cv2.TM_CCOEFF_NORMED)
+    corr = None
+    if _ezdic_gpu is not None and (device is not None or (search_img.size * template.size) >= 250_000):
+        corr = _ezdic_gpu.gpu_match_template_2d(search_img, template, device=device)
+    if corr is None:
+        corr = cv2.matchTemplate(search_img, template, cv2.TM_CCOEFF_NORMED)
     finite_corr = np.isfinite(corr)
     if not finite_corr.any():
         return _empty_template_match_result(last_rect, "NONFINITE_CORRELATION")
@@ -1801,9 +1821,9 @@ def _match_template_candidate_diagnostic(
     }
 
 
-def match_template_candidate(img8, last_rect, template, search_radius, *, return_diagnostics=False):
+def match_template_candidate(img8, last_rect, template, search_radius, *, return_diagnostics=False, device=None):
     """Track a 1D ROI; default return remains the historical two-tuple."""
-    result = _match_template_candidate_diagnostic(img8, last_rect, template, search_radius)
+    result = _match_template_candidate_diagnostic(img8, last_rect, template, search_radius, device=device)
     if return_diagnostics:
         return result
     return result["candidate_rect"], result["score"]
@@ -2628,11 +2648,17 @@ def _resolve_specimen_mask(reference, roi, settings):
     return mask, record, identity
 
 
-def _displacement_outliers(X, Y, U, V, threshold_px=1.0):
+def _displacement_outliers(X, Y, U, V, threshold_px=1.0, *, device=None):
     """Leave-one-out local quadratic prediction; never replace a measurement."""
     rejected = np.zeros(U.shape, dtype=bool)
     if not threshold_px:
         return rejected
+    if _ezdic_gpu is not None:
+        gpu_rej = _ezdic_gpu.batched_displacement_outliers_gpu(
+            X, Y, U, V, float(threshold_px), device=device
+        )
+        if gpu_rej is not None:
+            return gpu_rej
     for i, j in zip(*np.where(np.isfinite(U)&np.isfinite(V))):
         i0, i1 = max(0, i-2), min(U.shape[0], i+3)
         j0, j1 = max(0, j-2), min(U.shape[1], j+3)
@@ -2954,6 +2980,118 @@ def integer_cc_guess(
 
 
 _CANONICAL_INTEGER_GUESS = integer_cc_guess
+
+
+def _is_canonical_integer_guess() -> bool:
+    if integer_cc_guess is not _CANONICAL_INTEGER_GUESS:
+        return False
+    adapter = sys.modules.get("dic_virtual_extensometer_gui_v7_multi_roi_range")
+    if adapter is not None:
+        adapter_candidate = getattr(adapter, "integer_cc_guess", integer_cc_guess)
+        if callable(adapter_candidate) and adapter_candidate is not _CANONICAL_INTEGER_GUESS:
+            return False
+    return True
+
+
+def _batched_integer_guesses(
+    reference,
+    deformed,
+    xs,
+    ys,
+    subset_size,
+    search_radius,
+    seed_us,
+    seed_vs,
+    *,
+    need_competing=True,
+    device=None,
+):
+    """Compute batched POI integer ZNCC guesses on GPU when unpatched."""
+    if _ezdic_gpu is None or not _is_canonical_integer_guess() or len(xs) < 4:
+        return None
+    gpu_out = _ezdic_gpu.batched_integer_cc_guess_gpu(
+        reference,
+        deformed,
+        np.asarray(xs, dtype=np.float64),
+        np.asarray(ys, dtype=np.float64),
+        int(subset_size),
+        int(search_radius),
+        np.asarray(seed_us, dtype=np.float64),
+        np.asarray(seed_vs, dtype=np.float64),
+        device=device,
+    )
+    if gpu_out is None:
+        return None
+    status_all, corr_all, sx1_arr, sy1_arr, shapes = gpu_out
+    half = int(subset_size) // 2
+    s_size = int(subset_size)
+    out_list = []
+    for k in range(len(xs)):
+        st = int(status_all[k])
+        if st == 1:
+            out_list.append(_empty_integer_cc_diagnostic("OUT_OF_BOUNDS", return_diagnostics=True))
+            continue
+        if st == 2:
+            out_list.append(_empty_integer_cc_diagnostic("SEARCH_TOO_SMALL", return_diagnostics=True))
+            continue
+        if st == 3:
+            out_list.append(_empty_integer_cc_diagnostic("ZERO_VARIANCE", return_diagnostics=True))
+            continue
+        ch, cw = int(shapes[k, 0]), int(shapes[k, 1])
+        corr = corr_all[k, :ch, :cw]
+        finite_corr = np.isfinite(corr) & (corr > -1.5)
+        if not finite_corr.any():
+            out_list.append(_empty_integer_cc_diagnostic("NONFINITE_CORRELATION", return_diagnostics=True))
+            continue
+        safe_corr = np.where(finite_corr, corr, -1.0).astype(np.float32, copy=False)
+        _, max_val, _, max_loc = cv2.minMaxLoc(safe_corr)
+        if not np.isfinite(max_val):
+            out_list.append(_empty_integer_cc_diagnostic("NONFINITE_PEAK", return_diagnostics=True))
+            continue
+        px_k, py_k = max_loc
+        sx1 = int(sx1_arr[k])
+        sy1 = int(sy1_arr[k])
+        cand_patch = deformed[sy1 + py_k : sy1 + py_k + s_size, sx1 + px_k : sx1 + px_k + s_size]
+        if cand_patch.shape != (s_size, s_size) or not has_nonzero_variance(cand_patch):
+            out_list.append(_empty_integer_cc_diagnostic("ZERO_VARIANCE_CANDIDATE", return_diagnostics=True))
+            continue
+        dx, dy = subpixel_peak(safe_corr, px_k, py_k)
+        ix, iy = int(round(float(xs[k]))), int(round(float(ys[k])))
+        u = (sx1 + px_k + dx) - (ix - half)
+        v = (sy1 + py_k + dy) - (iy - half)
+        peak_diag = _correlation_peak_diagnostics(safe_corr, max_loc)
+        comp_zncc = comp_u = comp_v = np.nan
+        if need_competing:
+            competing = _competing_correlation_peak(
+                safe_corr, max_loc, exclusion_radius=peak_diag["second_peak_exclusion_radius"]
+            )
+            if competing is not None:
+                comp_x, comp_y = competing["location"]
+                comp_zncc = competing["zncc"]
+                comp_u = (sx1 + comp_x) - (ix - half)
+                comp_v = (sy1 + comp_y) - (iy - half)
+        peak_amb = bool(
+            np.isfinite(peak_diag["peak_margin"])
+            and np.isfinite(peak_diag["peak_ratio"])
+            and peak_diag["peak_margin"] < DEFAULT_PEAK_MARGIN_MIN
+            and peak_diag["peak_ratio"] < DEFAULT_PEAK_RATIO_MIN
+        )
+        out_list.append(
+            {
+                "u": float(u),
+                "v": float(v),
+                "zncc": float(max_val),
+                **peak_diag,
+                "competing_peak_zncc": float(comp_zncc),
+                "competing_peak_u": float(comp_u),
+                "competing_peak_v": float(comp_v),
+                "peak_is_ambiguous": peak_amb,
+                "search_level": 0,
+                "stop_reason": "peak_found",
+                "reason": "peak_found",
+            }
+        )
+    return out_list
 
 
 def _legacy_integer_guess(
@@ -3296,6 +3434,7 @@ def compute_strain_fields(
     max_condition_number=1e12,
     degree=2,
     robust=True,
+    device=None,
 ):
     """Local polynomial virtual strain gauge, without filling missing data.
 
@@ -3321,6 +3460,20 @@ def compute_strain_fields(
 
     ny, nx = X.shape
     win = _odd_window_size(window)
+    if _ezdic_gpu is not None:
+        gpu_strain = _ezdic_gpu.batched_compute_strain_fields_gpu(
+            X,
+            Y,
+            U,
+            V,
+            win=win,
+            max_condition_number=float(max_condition_number),
+            degree=int(degree),
+            robust=bool(robust),
+            device=device,
+        )
+        if gpu_strain is not None:
+            return gpu_strain
     half = win // 2
     Exx = np.full((ny, nx), np.nan)
     Eyy = np.full((ny, nx), np.nan)
@@ -3864,6 +4017,7 @@ def _run_2d_dic_multiscale(
     outlier_threshold_px=1.0,
     initialization="auto",
     experimental_full_search=False,
+    device=None,
     _global_initial_transform=None,
 ):
     """Recover large translations coarse-to-fine, then run the canonical fine solver."""
@@ -3908,13 +4062,19 @@ def _run_2d_dic_multiscale(
             raise ValueError("specimen mask must match the reference image shape")
         supported = ndimage.minimum_filter(mask_bool.astype(np.uint8), size=fine_subset, mode="constant", cval=0).astype(bool)
         eligible = supported[np.rint(Y).astype(int), np.rint(X).astype(int)]
-    pyramid_diagnostics = []
+    pyramid_diagnostics = [[] for _ in range(X.size)]
     pyramid_ambiguous = np.zeros(X.shape, dtype=bool)
-    for i in range(X.shape[0]):
-        for j in range(X.shape[1]):
+    ny_p, nx_p = X.shape
+    elig_coords = []
+    seed_u_state = {}
+    seed_v_state = {}
+    seed_p_state = {}
+    for i in range(ny_p):
+        for j in range(nx_p):
+            pidx = i * nx_p + j
             x_fine, y_fine = float(X[i, j]), float(Y[i, j])
             if not eligible[i, j]:
-                point_levels = [
+                pyramid_diagnostics[pidx] = [
                     {
                         "level_index": int(level_index),
                         "scale_x": float(scales_x[level_index]),
@@ -3953,45 +4113,107 @@ def _run_2d_dic_multiscale(
                     for level_index in range(coarse_count)
                 ]
                 initial_guesses[(i, j)] = (0.0, 0.0)
-                pyramid_diagnostics.append(point_levels)
                 continue
-            seed_p = _affine_initial_parameters(_global_initial_transform,x_fine,y_fine) if _global_initial_transform is not None else None
-            seed_u = float(seed_p[0]*scales_x[0]) if seed_p is not None else 0.
-            seed_v = float(seed_p[3]*scales_y[0]) if seed_p is not None else 0.
-            if seed_p is not None:
-                seed_p[0],seed_p[3] = seed_u,seed_v
-            point_levels = []
-            for level_index in range(coarse_count):
-                reference_level = reference_pyramid[level_index]
-                deformed_level = deformed_pyramid[level_index]
-                sx, sy = scales_x[level_index], scales_y[level_index]
-                x_level, y_level = x_fine * sx, y_fine * sy
-                subset_level = level_subset_sizes[level_index]
-                guess = _legacy_integer_guess(
+            sp = _affine_initial_parameters(_global_initial_transform, x_fine, y_fine) if _global_initial_transform is not None else None
+            su = float(sp[0] * scales_x[0]) if sp is not None else 0.0
+            sv = float(sp[3] * scales_y[0]) if sp is not None else 0.0
+            if sp is not None:
+                sp[0], sp[3] = su, sv
+            elig_coords.append((i, j, pidx, x_fine, y_fine))
+            seed_u_state[(i, j)] = su
+            seed_v_state[(i, j)] = sv
+            seed_p_state[(i, j)] = sp
+
+    for level_index in range(coarse_count):
+        reference_level = reference_pyramid[level_index]
+        deformed_level = deformed_pyramid[level_index]
+        sx, sy = scales_x[level_index], scales_y[level_index]
+        subset_level = level_subset_sizes[level_index]
+        lvl_xs = [x_f * sx for (_i, _j, _pidx, x_f, _y_f) in elig_coords]
+        lvl_ys = [y_f * sy for (_i, _j, _pidx, _x_f, y_f) in elig_coords]
+        lvl_sus = [seed_u_state[(i, j)] for (i, j, *_r) in elig_coords]
+        lvl_svs = [seed_v_state[(i, j)] for (i, j, *_r) in elig_coords]
+
+        batch_guesses = _batched_integer_guesses(
+            reference_level,
+            deformed_level,
+            lvl_xs,
+            lvl_ys,
+            subset_level,
+            search_radius,
+            lvl_sus,
+            lvl_svs,
+            need_competing=bool(experimental_full_search),
+            device=device,
+        )
+        if batch_guesses is None:
+            batch_guesses = [
+                _legacy_integer_guess(
                     reference_level,
                     deformed_level,
-                    x_level,
-                    y_level,
+                    xl,
+                    yl,
                     subset_level,
                     search_radius,
-                    initial_u=seed_u,
-                    initial_v=seed_v,
+                    initial_u=su_l,
+                    initial_v=sv_l,
                 )
-                guess_u = float(guess.get("u", 0.0))
-                guess_v = float(guess.get("v", 0.0))
-                p0 = [guess_u, 0.0, 0.0, guess_v, 0.0, 0.0]
-                if seed_p is not None and np.isfinite(seed_p).all():
-                    p0 = seed_p.copy()
-                    p0[0], p0[3] = guess_u, guess_v
-                boundary_ok = _displacement_support_is_inside(
-                    x_level,
-                    y_level,
-                    guess_u,
-                    guess_v,
-                    subset_level,
-                    deformed_level.shape,
-                )
-                if boundary_ok:
+                for xl, yl, su_l, sv_l in zip(lvl_xs, lvl_ys, lvl_sus, lvl_svs)
+            ]
+
+        p0_list = []
+        b_ok_list = []
+        ref_indices = []
+        for idx_e, (i, j, _pidx, _xf, _yf) in enumerate(elig_coords):
+            guess = batch_guesses[idx_e]
+            gu = float(guess.get("u", 0.0))
+            gv = float(guess.get("v", 0.0))
+            sp = seed_p_state[(i, j)]
+            p0 = [gu, 0.0, 0.0, gv, 0.0, 0.0]
+            if sp is not None and np.isfinite(sp).all():
+                p0 = sp.copy()
+                p0[0], p0[3] = gu, gv
+            p0_list.append(p0)
+            bok = _displacement_support_is_inside(lvl_xs[idx_e], lvl_ys[idx_e], gu, gv, subset_level, deformed_level.shape)
+            b_ok_list.append(bok)
+            if bok:
+                ref_indices.append(idx_e)
+
+        refined_map = {}
+        if (
+            _ezdic_gpu is not None
+            and prepared_levels
+            and refine is _CANONICAL_REFINERS[solver_name]
+            and len(ref_indices) >= 4
+        ):
+            gpu_refs = _ezdic_gpu.batched_refine_subsets_ic_gpu(
+                prepared_levels[level_index],
+                np.asarray([lvl_xs[k] for k in ref_indices], dtype=np.float64),
+                np.asarray([lvl_ys[k] for k in ref_indices], dtype=np.float64),
+                subset_level,
+                np.asarray([p0_list[k] for k in ref_indices], dtype=np.float64),
+                method="LM" if solver_name == DIC_SOLVER_ICLM else "GN",
+                max_iter=max_iter,
+                tol=conv_tol,
+                device=device,
+            )
+            if gpu_refs is not None:
+                for k_pos, orig_k in enumerate(ref_indices):
+                    refined_map[orig_k] = _coerce_refine_result(gpu_refs[k_pos])
+
+        for idx_e, (i, j, pidx, _xf, _yf) in enumerate(elig_coords):
+            x_level, y_level = lvl_xs[idx_e], lvl_ys[idx_e]
+            seed_u, seed_v = seed_u_state[(i, j)], seed_v_state[(i, j)]
+            seed_p = seed_p_state[(i, j)]
+            guess = batch_guesses[idx_e]
+            guess_u = float(guess.get("u", 0.0))
+            guess_v = float(guess.get("v", 0.0))
+            p0 = p0_list[idx_e]
+            boundary_ok = b_ok_list[idx_e]
+            if boundary_ok:
+                if idx_e in refined_map:
+                    refined = refined_map[idx_e]
+                else:
                     try:
                         refined = _coerce_refine_result(
                             refine(
@@ -4008,102 +4230,100 @@ def _run_2d_dic_multiscale(
                         )
                     except Exception:
                         refined = None
-                else:
-                    refined = None
-                refined_finite = bool(refined is not None and refined.get("finite"))
-                condition = refined.get("hessian_condition_number", refined.get("condition_number")) if refined else None
-                residual = refined.get("residual_rms") if refined else None
-                converged = refined.get("converged") if refined else None
-                margin, ratio = guess.get("peak_margin"), guess.get("peak_ratio")
-                similar_peak = bool(
-                    margin is not None and ratio is not None
-                    and np.isfinite([margin, ratio]).all()
-                    and margin < peak_margin_min and ratio < peak_ratio_min
-                )
-                layer_accepted = bool(
-                    refined_finite
-                    and float(refined["zncc"]) >= float(zncc_min)
-                    and (
-                        condition is None
-                        or (np.isfinite(float(condition)) and float(condition) <= max_condition_number)
-                    )
-                    and (not np.isfinite(max_residual_rms) or
-                         (residual is not None and np.isfinite(float(residual)) and float(residual) <= max_residual_rms))
-                    and (not reject_nonconverged or converged is None or bool(converged))
-                )
-                candidate = {"status": "NOT_EVALUATED", "result": None}
-                if experimental_full_search and layer_accepted and not similar_peak:
-                    candidate = _refine_competing_peak(
-                        guess, refined, p0, refine, reference_level, deformed_level,
-                        x_level, y_level, subset_level, max_iter=max_iter,
-                        conv_tol=conv_tol, zncc_min=zncc_min,
-                        max_condition_number=max_condition_number,
-                        max_residual_rms=max_residual_rms,
-                        prepared=prepared_levels[level_index] if prepared_levels else None,
-                    )
-                # Empty/boundary or rejected coarse matches do not establish
-                # two plausible correspondences. In particular their sentinel
-                # margin=0/ratio=1 must not become a persistent ambiguity.
-                level_ambiguous = experimental_full_search and (
-                    (layer_accepted and similar_peak) or candidate["status"] == "DISTINCT_VALID_CANDIDATE")
-                alternate = candidate["result"]
-                pyramid_ambiguous[i, j] |= level_ambiguous
-                layer_accepted = layer_accepted and not (level_ambiguous and reject_ambiguous_peaks)
-                layer_record = {
-                    "level_index": int(level_index),
-                    "scale_x": float(sx),
-                    "scale_y": float(sy),
-                    "scale": float(level_scales[level_index]),
-                    "pad": 0,
-                    "x": float(x_level),
-                    "y": float(y_level),
-                    "subset_size": int(subset_level),
-                    "seed_u": _serializable_float(seed_u),
-                    "seed_v": _serializable_float(seed_v),
-                    "guess_u": _serializable_float(guess_u),
-                    "guess_v": _serializable_float(guess_v),
-                    "guess_zncc": _serializable_float(guess.get("zncc")),
-                    "best_peak": _serializable_float(guess.get("best_peak")),
-                    "second_peak": _serializable_float(guess.get("second_peak")),
-                    "peak_margin": _serializable_float(guess.get("peak_margin")),
-                    "best_to_second_peak_ratio": _serializable_float(guess.get("best_to_second_peak_ratio")),
-                    "second_to_best_peak_ratio": _serializable_float(guess.get("second_to_best_peak_ratio")),
-                    "peak_is_ambiguous": level_ambiguous,
-                    "competing_peak_status": candidate["status"],
-                    "competing_peak_refined_u": _serializable_float(alternate.get("u") if alternate else None),
-                    "competing_peak_refined_v": _serializable_float(alternate.get("v") if alternate else None),
-                    "competing_peak_refined_zncc": _serializable_float(alternate.get("zncc") if alternate else None),
-                    "refine_u": _serializable_float(refined.get("u") if refined else None),
-                    "refine_v": _serializable_float(refined.get("v") if refined else None),
-                    "refine_zncc": _serializable_float(refined.get("zncc") if refined else None),
-                    "residual_rms": _serializable_float(residual),
-                    "hessian_condition_number": _serializable_float(condition),
-                    "iterations": int(refined.get("iterations", refined.get("iters", 0))) if refined else 0,
-                    "converged": None if converged is None else bool(converged),
-                    "stop_reason": str(refined.get("stop_reason", "")) if refined else (
-                        "boundary_support_failure" if not boundary_ok else "refine_failed"
-                    ),
-                    "boundary_support_ok": bool(boundary_ok),
-                    "accepted": layer_accepted,
-                }
-                point_levels.append(layer_record)
-                if layer_accepted:
-                    seed_u, seed_v = float(refined["u"]), float(refined["v"])
-                    seed_p = np.asarray(refined["p"], dtype=float).copy()
-                # Keep the last accepted seed when coarse correlation fails.
-                # A finite but rejected solution is not initialization evidence.
-                # A coarse boundary may become supported at the next level;
-                # continue with this seed and its proper coordinate scaling.
-                seed_u *= scales_x[level_index + 1] / sx
-                seed_v *= scales_y[level_index + 1] / sy
-                if seed_p is not None:
-                    seed_p[0] *= scales_x[level_index + 1] / sx
-                    seed_p[3] *= scales_y[level_index + 1] / sy
-            if seed_p is not None and np.isfinite(seed_p).all():
-                initial_guesses[(i, j)] = [float(value) for value in seed_p]
             else:
-                initial_guesses[(i, j)] = (float(seed_u), float(seed_v))
-            pyramid_diagnostics.append(point_levels)
+                refined = None
+            refined_finite = bool(refined is not None and refined.get("finite"))
+            condition = refined.get("hessian_condition_number", refined.get("condition_number")) if refined else None
+            residual = refined.get("residual_rms") if refined else None
+            converged = refined.get("converged") if refined else None
+            margin, ratio = guess.get("peak_margin"), guess.get("peak_ratio")
+            similar_peak = bool(
+                margin is not None and ratio is not None
+                and np.isfinite([margin, ratio]).all()
+                and margin < peak_margin_min and ratio < peak_ratio_min
+            )
+            layer_accepted = bool(
+                refined_finite
+                and float(refined["zncc"]) >= float(zncc_min)
+                and (
+                    condition is None
+                    or (np.isfinite(float(condition)) and float(condition) <= max_condition_number)
+                )
+                and (not np.isfinite(max_residual_rms) or
+                     (residual is not None and np.isfinite(float(residual)) and float(residual) <= max_residual_rms))
+                and (not reject_nonconverged or converged is None or bool(converged))
+            )
+            candidate = {"status": "NOT_EVALUATED", "result": None}
+            if experimental_full_search and layer_accepted and not similar_peak:
+                candidate = _refine_competing_peak(
+                    guess, refined, p0, refine, reference_level, deformed_level,
+                    x_level, y_level, subset_level, max_iter=max_iter,
+                    conv_tol=conv_tol, zncc_min=zncc_min,
+                    max_condition_number=max_condition_number,
+                    max_residual_rms=max_residual_rms,
+                    prepared=prepared_levels[level_index] if prepared_levels else None,
+                )
+            level_ambiguous = experimental_full_search and (
+                (layer_accepted and similar_peak) or candidate["status"] == "DISTINCT_VALID_CANDIDATE")
+            alternate = candidate["result"]
+            pyramid_ambiguous[i, j] |= level_ambiguous
+            layer_accepted = layer_accepted and not (level_ambiguous and reject_ambiguous_peaks)
+            layer_record = {
+                "level_index": int(level_index),
+                "scale_x": float(sx),
+                "scale_y": float(sy),
+                "scale": float(level_scales[level_index]),
+                "pad": 0,
+                "x": float(x_level),
+                "y": float(y_level),
+                "subset_size": int(subset_level),
+                "seed_u": _serializable_float(seed_u),
+                "seed_v": _serializable_float(seed_v),
+                "guess_u": _serializable_float(guess_u),
+                "guess_v": _serializable_float(guess_v),
+                "guess_zncc": _serializable_float(guess.get("zncc")),
+                "best_peak": _serializable_float(guess.get("best_peak")),
+                "second_peak": _serializable_float(guess.get("second_peak")),
+                "peak_margin": _serializable_float(guess.get("peak_margin")),
+                "best_to_second_peak_ratio": _serializable_float(guess.get("best_to_second_peak_ratio")),
+                "second_to_best_peak_ratio": _serializable_float(guess.get("second_to_best_peak_ratio")),
+                "peak_is_ambiguous": level_ambiguous,
+                "competing_peak_status": candidate["status"],
+                "competing_peak_refined_u": _serializable_float(alternate.get("u") if alternate else None),
+                "competing_peak_refined_v": _serializable_float(alternate.get("v") if alternate else None),
+                "competing_peak_refined_zncc": _serializable_float(alternate.get("zncc") if alternate else None),
+                "refine_u": _serializable_float(refined.get("u") if refined else None),
+                "refine_v": _serializable_float(refined.get("v") if refined else None),
+                "refine_zncc": _serializable_float(refined.get("zncc") if refined else None),
+                "residual_rms": _serializable_float(residual),
+                "hessian_condition_number": _serializable_float(condition),
+                "iterations": int(refined.get("iterations", refined.get("iters", 0))) if refined else 0,
+                "converged": None if converged is None else bool(converged),
+                "stop_reason": str(refined.get("stop_reason", "")) if refined else (
+                    "boundary_support_failure" if not boundary_ok else "refine_failed"
+                ),
+                "boundary_support_ok": bool(boundary_ok),
+                "accepted": layer_accepted,
+            }
+            pyramid_diagnostics[pidx].append(layer_record)
+            if layer_accepted:
+                seed_u, seed_v = float(refined["u"]), float(refined["v"])
+                seed_p = np.asarray(refined["p"], dtype=float).copy()
+            seed_u *= scales_x[level_index + 1] / sx
+            seed_v *= scales_y[level_index + 1] / sy
+            if seed_p is not None:
+                seed_p[0] *= scales_x[level_index + 1] / sx
+                seed_p[3] *= scales_y[level_index + 1] / sy
+            seed_u_state[(i, j)] = seed_u
+            seed_v_state[(i, j)] = seed_v
+            seed_p_state[(i, j)] = seed_p
+
+    for i, j, _pidx, _xf, _yf in elig_coords:
+        sp = seed_p_state[(i, j)]
+        if sp is not None and np.isfinite(sp).all():
+            initial_guesses[(i, j)] = [float(value) for value in sp]
+        else:
+            initial_guesses[(i, j)] = (float(seed_u_state[(i, j)]), float(seed_v_state[(i, j)]))
     field = run_2d_dic(
         reference,
         deformed,
@@ -4136,6 +4356,7 @@ def _run_2d_dic_multiscale(
         specimen_mask=specimen_mask, strain_degree=strain_degree,
         robust_strain=robust_strain, outlier_threshold_px=outlier_threshold_px,
         initialization=initialization, experimental_full_search=experimental_full_search,
+        device=device,
         _global_initial_transform=_global_initial_transform,
     )
     field["pyramid_levels_requested"] = int(pyramid_levels)
@@ -4183,6 +4404,7 @@ def run_2d_dic(
     outlier_threshold_px=1.0,
     initialization="auto",
     experimental_full_search=False,
+    device=None,
     _global_initial_transform=None,
     _initial_guesses=None,
     _pyramid_diagnostics=None,
@@ -4297,6 +4519,7 @@ def run_2d_dic(
             specimen_mask=specimen_mask, strain_degree=strain_degree,
             robust_strain=robust_strain, outlier_threshold_px=outlier_threshold_px,
             initialization=initialization, experimental_full_search=experimental_full_search,
+            device=device,
             _global_initial_transform=global_transform,
         )
     refine = _legacy_refiner_for(solver_name)
@@ -4430,6 +4653,94 @@ def run_2d_dic(
             }
         )
 
+    # Batched GPU ZNCC + IC-GN/IC-LM pre-evaluation across all eligible POIs
+    gpu_guess_cache = {}
+    gpu_refine_cache = {}
+    if _ezdic_gpu is not None and _is_canonical_integer_guess():
+        elig_items = []
+        for ii in range(ny):
+            for jj in range(nx):
+                if not eligible[ii, jj]:
+                    continue
+                px_e, py_e = float(grid_X[ii, jj]), float(grid_Y[ii, jj])
+                seed_e = _affine_initial_parameters(global_transform, px_e, py_e) if global_transform is not None else (0.0, 0.0)
+                if _initial_guesses is not None:
+                    seed_e = _initial_guesses.get((ii, jj), seed_e)
+                try:
+                    sv_e = np.asarray(seed_e, dtype=float).ravel()
+                    if sv_e.size >= 6 and np.isfinite(sv_e[:6]).all():
+                        sp_e = sv_e[:6].copy()
+                        su_e, sv_v_e = float(sp_e[0]), float(sp_e[3])
+                    else:
+                        sp_e = None
+                        su_e, sv_v_e = float(sv_e[0]), float(sv_e[1])
+                except (TypeError, ValueError, IndexError):
+                    sp_e = None
+                    su_e = sv_v_e = 0.0
+                elig_items.append((ii, jj, px_e, py_e, su_e, sv_v_e, sp_e))
+
+        if len(elig_items) >= 4:
+            bg = _batched_integer_guesses(
+                reference,
+                deformed,
+                [it[2] for it in elig_items],
+                [it[3] for it in elig_items],
+                subset_size,
+                effective_search_radius,
+                [it[4] for it in elig_items],
+                [it[5] for it in elig_items],
+                need_competing=bool(experimental_full_search),
+                device=device,
+            )
+            if bg is not None:
+                refine_queue = []
+                for idx_it, (ii, jj, px_e, py_e, _su_e, _sv_e, sp_e) in enumerate(elig_items):
+                    g_it = bg[idx_it]
+                    gpu_guess_cache[(ii, jj)] = g_it
+                    if prepared_images is None or refine is not _CANONICAL_REFINERS[solver_name]:
+                        continue
+                    g_reason = str(g_it.get("stop_reason", g_it.get("reason", "")))
+                    if g_reason in _EMPTY_GUESS_REASONS:
+                        continue
+                    u0_e = float(g_it.get("u", 0.0))
+                    v0_e = float(g_it.get("v", 0.0))
+                    cc_e = float(g_it.get("zncc", -1.0))
+                    if np.isfinite([u0_e, v0_e, cc_e]).all() and not _displacement_support_is_inside(
+                        px_e, py_e, u0_e, v0_e, subset_size, deformed.shape
+                    ):
+                        continue
+                    mg_e = g_it.get("peak_margin")
+                    rt_e = g_it.get("peak_ratio")
+                    amb_e = bool(
+                        mg_e is not None
+                        and rt_e is not None
+                        and np.isfinite([mg_e, rt_e]).all()
+                        and (float(mg_e) < peak_margin_min and float(rt_e) < peak_ratio_min)
+                    )
+                    if amb_e and reject_ambiguous_peaks:
+                        continue
+                    p0_e = [u0_e, 0.0, 0.0, v0_e, 0.0, 0.0]
+                    if sp_e is not None:
+                        p0_e = sp_e.copy()
+                        p0_e[0], p0_e[3] = u0_e, v0_e
+                    refine_queue.append((ii, jj, px_e, py_e, p0_e))
+
+                if len(refine_queue) >= 4:
+                    br = _ezdic_gpu.batched_refine_subsets_ic_gpu(
+                        prepared_images,
+                        np.asarray([rq[2] for rq in refine_queue], dtype=np.float64),
+                        np.asarray([rq[3] for rq in refine_queue], dtype=np.float64),
+                        subset_size,
+                        np.asarray([rq[4] for rq in refine_queue], dtype=np.float64),
+                        method="LM" if solver_name == DIC_SOLVER_ICLM else "GN",
+                        max_iter=max_iter,
+                        tol=conv_tol,
+                        device=device,
+                    )
+                    if br is not None:
+                        for rq_idx, (ii, jj, *_rest) in enumerate(refine_queue):
+                            gpu_refine_cache[(ii, jj)] = br[rq_idx]
+
     for i in range(ny):
         for j in range(nx):
             point_idx = i * nx + j
@@ -4457,16 +4768,19 @@ def run_2d_dic(
             except (TypeError, ValueError, IndexError):
                 seed_p = None
                 seed_u = seed_v = 0.0
-            guess = _legacy_integer_guess(
-                reference,
-                deformed,
-                px,
-                py,
-                subset_size,
-                effective_search_radius,
-                initial_u=seed_u,
-                initial_v=seed_v,
-            )
+            if (i, j) in gpu_guess_cache:
+                guess = gpu_guess_cache[(i, j)]
+            else:
+                guess = _legacy_integer_guess(
+                    reference,
+                    deformed,
+                    px,
+                    py,
+                    subset_size,
+                    effective_search_radius,
+                    initial_u=seed_u,
+                    initial_v=seed_v,
+                )
             guess_reason = str(guess.get("stop_reason", guess.get("reason", "")))
             if guess_reason in _EMPTY_GUESS_REASONS:
                 peak_is_ambiguous[i, j] = bool(pyramid_ambiguous[i, j])
@@ -4535,21 +4849,24 @@ def run_2d_dic(
             if seed_p is not None:
                 p0 = seed_p.copy()
                 p0[0], p0[3] = u0, v0
-            try:
-                result = refine(
-                    reference,
-                    deformed,
-                    px,
-                    py,
-                    subset_size,
-                    p0=p0,
-                    max_iter=max_iter,
-                    tol=conv_tol,
-                    **({"_prepared": prepared_images} if prepared_images is not None else {}),
-                )
-            except Exception:
-                result = None
-                invalid_reason[i, j] = "REFINE_EXCEPTION"
+            if (i, j) in gpu_refine_cache:
+                result = gpu_refine_cache[(i, j)]
+            else:
+                try:
+                    result = refine(
+                        reference,
+                        deformed,
+                        px,
+                        py,
+                        subset_size,
+                        p0=p0,
+                        max_iter=max_iter,
+                        tol=conv_tol,
+                        **({"_prepared": prepared_images} if prepared_images is not None else {}),
+                    )
+                except Exception:
+                    result = None
+                    invalid_reason[i, j] = "REFINE_EXCEPTION"
             if result is None:
                 invalid_reason[i, j] = invalid_reason[i, j] or "REFINE_FAILED"
                 stop_reason[i, j] = stop_reason[i, j] or "refine_failed"
@@ -4689,7 +5006,7 @@ def run_2d_dic(
                 progress_callback(point_idx + 1, total)
 
     raw_U, raw_V = U.copy(), V.copy()
-    spatial_outlier = _displacement_outliers(X, Y, U, V, outlier_threshold_px)
+    spatial_outlier = _displacement_outliers(X, Y, U, V, outlier_threshold_px, device=device)
     U[spatial_outlier] = V[spatial_outlier] = np.nan
     valid[spatial_outlier] = False
     invalid_reason[spatial_outlier] = "SPATIAL_OUTLIER"
@@ -4715,6 +5032,7 @@ def run_2d_dic(
         smooth_sigma=smooth_sigma,
         max_condition_number=max_condition_number,
         degree=strain_degree, robust=robust_strain,
+        device=device,
     )
     strains["strain_invalid_reason"][subset_foldover] = "NONPOSITIVE_SUBSET_JACOBIAN"
     strain_valid = np.asarray(strains["strain_valid"], dtype=bool) & valid
