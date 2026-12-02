@@ -135,8 +135,10 @@ def _scope(reader, experiment, source, destination, selection, abort):
     return reference, result, shutil.disk_usage(destination.parent).free
 
 
-def inspect_sequence(experiment, output, selection=SequenceSelection(), *, expected_id=None, cancelled=None):
+def inspect_sequence(experiment, output, selection=None, *, expected_id=None, cancelled=None):
     """Check the selected source images and estimate destination space without writing."""
+    if selection is None:
+        selection = SequenceSelection()
     source, destination, _ = _layout(experiment, output)
     with _source_reader(source, expected_id) as (reader, record, check_source):
         _, scope, available = _scope(reader, record, source, destination, selection, lambda: _check_cancel(cancelled))
@@ -171,8 +173,8 @@ def _copy_images(stage, source, frames, scope, abort, report):
             original, _ = _file(source, asset.path)
             name = _image_name(index)
 
-            def advance(copied):
-                report(TransferProgress("copying", name, done + copied, scope["image_bytes"], index, scope["frames"]))
+            def advance(copied, _name=name, _done=done, _index=index):
+                report(TransferProgress("copying", _name, _done + copied, scope["image_bytes"], _index, scope["frames"]))
 
             with (stage / name).open("xb") as sink:
                 digest = _read_bytes(original, asset.size, abort, sink=sink, advance=advance)
@@ -191,8 +193,10 @@ def _copy_images(stage, source, frames, scope, abort, report):
     return {"file": SEQUENCE_INDEX, "bytes": size, "sha256": _read_bytes(index_path, size, abort)}
 
 
-def export_sequence(experiment, output, selection=SequenceSelection(), *, expected_id=None, cancelled=None, progress=None):
+def export_sequence(experiment, output, selection=None, *, expected_id=None, cancelled=None, progress=None):
     """Publish a checked standalone sequence under a fresh destination name."""
+    if selection is None:
+        selection = SequenceSelection()
     def abort():
         _check_cancel(cancelled)
 
@@ -258,8 +262,8 @@ def _verify_rows(root, manifest, rows, abort, report):
         if meta.st_size != size:
             raise CaptureError("TRANSFER_CHANGED", f"size differs from the image index: {name}")
 
-        def advance(checked):
-            report(TransferProgress("checking", name, done + checked, manifest["image_bytes"], index,
+        def advance(checked, _name=name, _done=done, _index=index):
+            report(TransferProgress("checking", _name, _done + checked, manifest["image_bytes"], _index,
                                     manifest["frames"]))
 
         _check_digest(_read_bytes(path, size, abort, advance=advance), row["sha256"], name)

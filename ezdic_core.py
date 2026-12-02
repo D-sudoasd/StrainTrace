@@ -3277,15 +3277,16 @@ def _refine_subset_ic(reference, deformed, x, y, subset_size, p0=None,
     mu, converged, reason, increment = 1e-3, False, "max_iterations", np.nan
     iteration = 0
     use_forward = False
-    for iteration in range(1, int(max_iter)+1):
+    for step in range(1, int(max_iter)+1):
+        iteration = step
         residual, cost = state
         if use_forward:
             # At a noisy optimum the fixed reference Jacobian can point uphill.
             # Recompute the normalized target Jacobian only for stalled subsets.
             mx = float(x)+p[0]+(1+p[1])*xf+p[2]*yf
             my = float(y)+p[3]+p[4]*xf+(1+p[5])*yf
-            def sample(dx, dy):
-                return ndimage.map_coordinates(prepared["coefficients"], [my+dy, mx+dx],
+            def sample(dx, dy, _mx=mx, _my=my):
+                return ndimage.map_coordinates(prepared["coefficients"], [_my+dy, _mx+dx],
                                               order=5, mode="mirror", prefilter=False)
             g = sample(0, 0)
             g -= g.mean()
@@ -6450,10 +6451,10 @@ def _assert_no_reparse_components(path, *, allow_missing_leaf=True):
         current = current / part
         try:
             info = os.lstat(str(current))
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             if allow_missing_leaf:
                 return
-            raise CoreError("PATH_COMPONENT_MISSING", {"path": str(current)})
+            raise CoreError("PATH_COMPONENT_MISSING", {"path": str(current)}) from exc
         except OSError as exc:
             raise CoreError("PATH_COMPONENT_ERROR", {"path": str(current), "message": str(exc)}) from exc
         attributes = int(getattr(info, "st_file_attributes", 0))
