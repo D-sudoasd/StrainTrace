@@ -1196,11 +1196,15 @@ def build_parser() -> argparse.ArgumentParser:
     run = subparsers.add_parser("run", help="run an analysis without GUI/Tk")
     _config_argument(run)
     run.add_argument("--progress-json", action="store_true", help="emit line-delimited JSON progress events")
+    run.add_argument("--device", choices=("auto", "gpu", "cuda", "opencl", "cpu"), default=None, help="compute backend (default: auto discrete GPU)")
+    run.add_argument("--no-gpu", action="store_true", help="disable GPU acceleration and run on CPU")
     verify = subparsers.add_parser("verify-manifest", help="recompute manifest/input/output/code integrity")
     verify.add_argument("--manifest", type=Path, required=True, help="path to run_manifest.json")
     benchmark = subparsers.add_parser("benchmark", help="run the locked synthetic benchmark")
     benchmark.add_argument("--cases", type=Path, help="exact locked benchmark document")
     benchmark.add_argument("--output", type=Path, help="benchmark output directory")
+    benchmark.add_argument("--device", choices=("auto", "gpu", "cuda", "opencl", "cpu"), default=None, help="compute backend (default: auto discrete GPU)")
+    benchmark.add_argument("--no-gpu", action="store_true", help="disable GPU acceleration and run on CPU")
     subparsers.add_parser("agent", help="headless Agent-driven sample DIC workflow")
     subparsers.add_parser("capture", help="discover, acquire and verify a Capture experiment")
     from straintrace_campaign.cli import add_campaign_parser
@@ -1255,11 +1259,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_json_line(sys.stdout, normalized, indent=2)
         return EXIT_SUCCESS
     if args.command == "run":
-        return _run_command(args.config, args.progress_json)
+        core = _import_core()
+        chosen_dev = "cpu" if getattr(args, "no_gpu", False) else getattr(args, "device", None)
+        with core.device_context(chosen_dev):
+            return _run_command(args.config, args.progress_json)
     if args.command == "verify-manifest":
         return _verify_command(args.manifest)
     if args.command == "benchmark":
-        return _benchmark_command(args.cases, args.output)
+        core = _import_core()
+        chosen_dev = "cpu" if getattr(args, "no_gpu", False) else getattr(args, "device", None)
+        with core.device_context(chosen_dev):
+            return _benchmark_command(args.cases, args.output)
     _write_error("CLI_USAGE_ERROR", f"unsupported command: {args.command}", exit_code=EXIT_CONFIG_ERROR)
     return EXIT_CONFIG_ERROR
 

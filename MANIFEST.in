@@ -1,4 +1,5 @@
 include README.md README_使用说明.txt LICENSE.txt NOTICE_Attribution_and_Usage.txt CITATION.cff VERSION.txt .zenodo.json CONTRIBUTING.md SUPPORT.md
+include ezdic_gpu.py
 include RELEASE_NOTES*.md
 include requirements*.txt build_release.ps1 *.spec start_ezDIC.bat start_Capture.bat
 include scripts/start_windows.ps1
