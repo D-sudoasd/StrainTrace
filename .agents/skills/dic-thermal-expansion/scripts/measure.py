@@ -1,0 +1,155 @@
+"""Run StrainTrace virtual gauges from an agreed first-frame geometry and alignment."""
+import argparse
+import hashlib
+import importlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from PIL import Image
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def read_gray(path):
+    with Image.open(path) as image:
+        if image.mode != "L":
+            raise ValueError(f"Expected 8-bit grayscale: {path}")
+        return np.asarray(image)
+
+
+def track(core, ref, image, point, settings):
+    x,y = point
+    side,radius = settings["subset_px"],settings["radius_px"]
+    border = radius+2
+    half = side//2
+    x0,y0 = x-half-border,y-half-border
+    extent = side+2*border
+    slices = np.s_[y0:y0+extent,x0:x0+extent]
+    rect = (border,border,side,side)
+    template = ref[y-half:y+half+1,x-half:x+half+1].astype(np.float32)
+    forward = core.match_template_candidate_diagnostic(image[slices],rect,template,radius)
+    candidate = forward["candidate_rect"]
+    delta = np.subtract(candidate[:2],rect[:2])
+    score = forward["score"]
+    valid = score >= settings["min_corr"] and not forward["peak_is_ambiguous"] and max(abs(delta)) < radius-1
+    error = np.nan
+    if valid:
+        patch = core.extract_patch_subpixel(image[slices],candidate)
+        reverse = core.match_template_candidate_diagnostic(ref[slices],rect,patch,radius)
+        error = np.linalg.norm(np.subtract(reverse["candidate_rect"][:2],rect[:2]))
+        valid = reverse["score"] >= settings["min_corr"] and not reverse["peak_is_ambiguous"] and error <= settings["max_fb_px"]
+    return np.asarray(point)+delta,score,error,valid
+
+
+def fit_windows(means,windows):
+    rows=[]
+    for key,series in means.groupby("id",sort=False):
+        for win in windows:
+            if "ids" in win and key not in win["ids"]:
+                continue
+            data=series.dropna(subset=["microstrain"])
+            t=data.temperature_C
+            keep=t.notna()
+            if "low" in win:
+                keep &= t.gt(win["low"]) if win.get("open_low") else t.ge(win["low"])
+            if "high" in win:
+                keep &= t.le(win["high"])
+            t=t[keep].to_numpy()
+            e=data.loc[keep,"microstrain"].to_numpy()
+            if len(t)<3 or np.ptp(t)==0:
+                raise ValueError(f"Insufficient observations for {key} {win['name']}")
+            slope,intercept=np.polyfit(t,e,1)
+            residual=e-(slope*t+intercept)
+            total=np.sum((e-e.mean())**2)
+            rows.append(dict(id=key,sample=series["sample"].iloc[0],direction=series.direction.iloc[0],
+                             window=win["name"],n=len(t),Tmin_C=min(t),Tmax_C=max(t),
+                             CTE_micro_per_K=slope,intercept_microstrain=intercept,
+                             R2=1-np.sum(residual**2)/total if total>0 else np.nan,
+                             residual_rms_microstrain=np.sqrt(np.mean(residual**2))))
+    return pd.DataFrame(rows)
+
+
+def run(cfgfile,aligned,out,repo):
+    repo=repo.resolve()
+    sys.path.insert(0,str(repo))
+    core=importlib.import_module("ezdic_core")
+    if Path(core.__file__).resolve() != repo / "ezdic_core.py":
+        raise RuntimeError("StrainTrace core path mismatch")
+    cfg=json.loads(cfgfile.read_text(encoding="utf-8-sig"))
+    root=(cfgfile.parent / cfg["images"]).resolve()
+    al=pd.read_csv(aligned)
+    paths=[root/n for n in al.filename]
+    if (not np.array_equal(al.frame,np.arange(len(al))) or len(set(paths))!=len(paths)
+            or set(paths)!=set(root.glob("*.tif")) or not np.isfinite(al.temperature_C).all()):
+        raise ValueError("Invalid frame-temperature alignment")
+    settings=cfg["tracking"]
+    side=settings["subset_px"]
+    if side<=0 or side%2!=1 or settings["radius_px"]<2:
+        raise ValueError("Check subset size and search radius")
+    margin=side//2+settings["radius_px"]+2
+    ref=read_gray(paths[0])
+    gauges=[]
+    directions=cfg["directions"]
+    if len({v["id"] for v in directions})!=len(directions) or not directions:
+        raise ValueError("Each measured direction needs a unique id")
+    for v in directions:
+        if not 1<=v["min_valid"]<=len(v["gauges"]):
+            raise ValueError(f"Invalid min_valid for {v['id']}")
+        for number,ends in enumerate(v["gauges"],1):
+            if np.asarray(ends).shape!=(2,2) or not np.issubdtype(np.asarray(ends).dtype,np.integer):
+                raise ValueError("Expected two integral first-frame (x,y) coordinates per gauge")
+            a,b=map(tuple,ends)
+            for x,y in (a,b):
+                if min(x,y,ref.shape[1]-1-x,ref.shape[0]-1-y)<margin:
+                    raise ValueError(f"Incomplete search window: {v['id']} {number}")
+            l0=np.linalg.norm(np.subtract(b,a))
+            if l0==0:
+                raise ValueError("Coincident gauge endpoints")
+            gauges.append((v["id"],number,a,b,l0))
+    points=sorted({p for _,_,a,b,_ in gauges for p in (a,b)})
+    out.mkdir(parents=True,exist_ok=False)
+    shutil.copyfile(cfgfile,out/"config.json")
+    shutil.copyfile(aligned,out/"alignment.csv")
+    rows=[]
+    for frame,path in enumerate(paths):
+        image=read_gray(path) if frame else ref
+        if image.shape!=ref.shape:
+            raise ValueError(f"Frame size changed: {path}")
+        result={p:track(core,ref,image,p,settings) if frame else (np.asarray(p),1.,0.,True) for p in points}
+        for key,k,a,b,l0 in gauges:
+            pa,sa,ea,va=result[a];pb,sb,eb,vb=result[b]
+            good=va and vb
+            length=np.linalg.norm(pb-pa) if good else np.nan
+            rows.append((key,frame,k,*pa,*pb,sa,sb,ea,eb,good,l0,length,length-l0,(length/l0-1)*1e6))
+        if frame%100==0:
+            print(f"{out.name}: {frame+1}/{len(paths)}",flush=True)
+    data=pd.DataFrame(rows,columns="id frame gauge x1 y1 x2 y2 corr1 corr2 fb1_px fb2_px valid L0_px L_px delta_L_px microstrain".split())
+    means=data.groupby(["id","frame"],sort=False).agg(valid_gauges=("valid","sum"),microstrain=("microstrain","mean"),
+                            L_px=("L_px","mean"),delta_L_px=("delta_L_px","mean")).reset_index()
+    info=pd.DataFrame([{k:v[k] for k in ("id","sample","direction","min_valid")} for v in directions])
+    means=means.merge(info,validate="many_to_one").merge(al[["frame","filename","temperature_C"]],validate="many_to_one")
+    means.loc[means.valid_gauges<means.min_valid,["microstrain","L_px","delta_L_px"]]=np.nan
+    summary=fit_windows(means,cfg["windows"])
+    for df,filename in [(data,"gauges.csv"),(means,"frames.csv"),(summary,"fits.csv")]:
+        df.to_csv(out/filename,index=False,encoding="utf-8-sig")
+    rev=subprocess.run(["git","-C",str(repo),"rev-parse","HEAD"],capture_output=True,text=True)
+    provenance=dict(images=str(root),core_file=str(core.__file__),core_sha256=sha(core.__file__),
+                    core_commit=rev.stdout.strip() or None,alignment_sha256=sha(aligned),
+                    config_sha256=sha(cfgfile),first_image_sha256=sha(paths[0]),frames=len(paths))
+    (out/"provenance.json").write_text(json.dumps(provenance,ensure_ascii=False,indent=2),encoding="utf8")
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    for name in ("config","alignment","output"):
+        p.add_argument(name,type=Path)
+    p.add_argument("--repo",type=Path,required=True)
+    a=p.parse_args()
+    run(a.config,a.alignment,a.output,a.repo)
