@@ -16,6 +16,20 @@ import ezdic_gpu as gpu
 CV2_AVAILABLE = importlib.util.find_spec("cv2") is not None
 
 
+def _available_backends(*candidates: str) -> list[str]:
+    available: list[str] = []
+    for name in candidates:
+        if name in ("cpu", "auto"):
+            available.append(name)
+            continue
+        try:
+            if gpu.get_gpu_backend(name).backend == name:
+                available.append(name)
+        except RuntimeError:
+            pass
+    return available
+
+
 def test_default_preference_and_discrete_nvidia_ranking(monkeypatch):
     monkeypatch.delenv("STRAINTRACE_DEVICE", raising=False)
     monkeypatch.delenv("EZDIC_DEVICE", raising=False)
@@ -37,6 +51,10 @@ def test_default_preference_and_discrete_nvidia_ranking(monkeypatch):
     monkeypatch.delenv("STRAINTRACE_DEVICE", raising=False)
     monkeypatch.setenv("SYNRAD_GPU", "0")
     assert gpu.resolve_device_preference() == "cpu"
+    monkeypatch.delenv("SYNRAD_GPU", raising=False)
+    monkeypatch.setenv("STRAINTRACE_DEVICE", "   ")
+    assert gpu.resolve_device_preference() == "auto"
+    monkeypatch.delenv("STRAINTRACE_DEVICE", raising=False)
 
     # Mock dual-GPU host: AMD gfx1036 (36.03 GiB unified RAM, 1 CU) vs RTX 5060 Ti (15.90 GiB VRAM, 36 CUs)
     amd_igpu = SimpleNamespace(
@@ -108,7 +126,10 @@ def test_gpu_kernels_direct_cupy_and_opencl_equivalence():
             np.testing.assert_allclose(us, tx, atol=2e-3)
             np.testing.assert_allclose(vs, ty, atol=2e-3)
 
-            res_cl = gpu.batched_refine_subsets_ic_gpu(prep, xs, ys, 21, p0, method=method, device="opencl")
+            try:
+                res_cl = gpu.batched_refine_subsets_ic_gpu(prep, xs, ys, 21, p0, method=method, device="opencl")
+            except RuntimeError:
+                res_cl = None
             if res_cl is not None:
                 np.testing.assert_allclose(us, [r["u"] for r in res_cl], atol=1e-12)
                 np.testing.assert_allclose(vs, [r["v"] for r in res_cl], atol=1e-12)
@@ -200,7 +221,7 @@ def test_gpu_adversarial_edge_cases_and_validation_errors():
     tpl_const = np.full((15, 15), 7.0, dtype=np.float64)
     tpl_nan = np.full((15, 15), np.nan, dtype=np.float64)
 
-    for backend in ("cpu", "cupy", "opencl", "auto"):
+    for backend in _available_backends("cpu", "cupy", "opencl", "auto"):
         assert gpu.gpu_match_template_2d(empty_2d, empty_2d, device=backend) is None
         assert gpu.gpu_match_template_2d(const_img, tpl_const, device=backend) is None
         assert gpu.gpu_match_template_2d(nan_img, tpl_nan, device=backend) is None
@@ -298,14 +319,15 @@ def test_gpu_non_contiguous_readonly_and_multithreaded_concurrency():
     tpl = ref_view[48:79, 48:79]
     search = defm_view[36:92, 36:92]
 
-    # Reference runs on single thread
-    ref_ic = gpu.batched_refine_subsets_ic_gpu(prep, xs, ys, 21, p0, method="GN", device="opencl")
+    # Reference runs on single thread when OpenCL is available
+    has_opencl = "opencl" in _available_backends("opencl")
+    ref_ic = gpu.batched_refine_subsets_ic_gpu(prep, xs, ys, 21, p0, method="GN", device="opencl") if has_opencl else None
     ref_st = gpu.batched_compute_strain_fields_gpu(
         X, Y, U_aff, V_aff, win=5, max_condition_number=1e12, degree=2, robust=True, device="opencl"
-    )
-    ref_tm = gpu.gpu_match_template_2d(search, tpl, device="opencl")
+    ) if has_opencl else None
+    ref_tm = gpu.gpu_match_template_2d(search, tpl, device="opencl") if has_opencl else None
 
-    for backend in ("opencl", "cupy", "auto"):
+    for backend in _available_backends("opencl", "cupy", "auto"):
         def _worker(idx: int, b: str = backend):
             cc = gpu.batched_integer_cc_guess_gpu(ref_view, defm_view, xs, ys, 21, 5, zeros, zeros, device=b)
             ic = gpu.batched_refine_subsets_ic_gpu(prep, xs, ys, 21, p0, method="GN", device=b)
@@ -351,3 +373,188 @@ def test_opencl_rejects_cpu_only_platform():
     fake_cl = SimpleNamespace(get_platforms=lambda: [_CPUPlatform()], device_type=SimpleNamespace(GPU=4))
     with patch.dict("sys.modules", {"pyopencl": fake_cl}):
         assert gpu.select_opencl_device(require_fp64=True) is None
+
+
+def test_upfront_device_validation_and_error_propagation(monkeypatch):
+    """Invalid devices fail upfront; explicit backend errors propagate; auto falls back only on expected errors."""
+    empty_2d = np.empty((0, 0), dtype=np.float64)
+    empty_1d = np.empty((0,), dtype=np.float64)
+    dummy_2d = np.zeros((8, 8), dtype=np.float64)
+    dummy_prep = {
+        "reference": dummy_2d,
+        "fx": dummy_2d,
+        "fy": dummy_2d,
+        "coefficients": dummy_2d,
+    }
+    for bad in ("tpu", "vulkan", "unknown_dev", "cuda:99", "", "   "):
+        with pytest.raises(ValueError, match="Unsupported compute device"):
+            gpu.resolve_device_preference(bad)
+        with pytest.raises(ValueError, match="Unsupported compute device"):
+            with gpu.device_context(bad):
+                pass
+        with pytest.raises(ValueError, match="Unsupported compute device"):
+            gpu.get_gpu_backend(bad)
+        with pytest.raises(ValueError, match="Unsupported compute device"):
+            gpu.gpu_match_template_2d(empty_2d, empty_2d, device=bad)
+        with pytest.raises(ValueError, match="Unsupported compute device"):
+            gpu.batched_integer_cc_guess_gpu(
+                dummy_2d, dummy_2d, empty_1d, empty_1d, 5, 2, empty_1d, empty_1d, device=bad
+            )
+        with pytest.raises(ValueError, match="Unsupported compute device"):
+            gpu.batched_refine_subsets_ic_gpu(
+                dummy_prep, empty_1d, empty_1d, 5, np.empty((0, 6), dtype=np.float64), device=bad
+            )
+        with pytest.raises(ValueError, match="Unsupported compute device"):
+            gpu.batched_compute_strain_fields_gpu(
+                empty_2d,
+                empty_2d,
+                empty_2d,
+                empty_2d,
+                win=5,
+                max_condition_number=1e8,
+                degree=1,
+                robust=True,
+                device=bad,
+            )
+        with pytest.raises(ValueError, match="Unsupported compute device"):
+            gpu.batched_displacement_outliers_gpu(
+                empty_2d, empty_2d, empty_2d, empty_2d, 1.0, device=bad
+            )
+
+    for bad_type in (123, True):
+        with pytest.raises(TypeError, match="device must be a string or None"):
+            gpu.resolve_device_preference(bad_type)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="device must be a string or None"):
+            with gpu.device_context(bad_type):  # type: ignore[arg-type]
+                pass
+        with pytest.raises(TypeError, match="device must be a string or None"):
+            gpu.get_gpu_backend(bad_type)  # type: ignore[arg-type]
+
+    if CV2_AVAILABLE:
+        import ezdic_core as core
+
+        img = np.zeros((32, 32), dtype=np.float32)
+        grid = np.zeros((3, 3), dtype=np.float64)
+        short_xy = np.array([10.0, 20.0], dtype=np.float64)
+        short_uv = np.zeros(2, dtype=np.float64)
+        for bad in ("bad_device", "vulkan", "cuda:99", "", "   "):
+            with pytest.raises(ValueError, match="Unsupported compute device"):
+                core.run_2d_dic(img, img, (0, 0, 32, 32), device=bad)
+            with pytest.raises(ValueError, match="Unsupported compute device"):
+                core.compute_strain_fields(grid, grid, grid, grid, device=bad)
+            with pytest.raises(ValueError, match="Unsupported compute device"):
+                core.match_template_candidate(
+                    img, (4, 4, 8, 8), np.zeros((8, 8), dtype=np.float32), 4, device=bad
+                )
+            with pytest.raises(ValueError, match="Unsupported compute device"):
+                core._displacement_outliers(grid, grid, grid, grid, device=bad)
+            with pytest.raises(ValueError, match="Unsupported compute device"):
+                core._batched_integer_guesses(
+                    img, img, short_xy, short_xy, 7, 2, short_uv, short_uv, device=bad
+                )
+        for bad_type in (123, True):
+            with pytest.raises(TypeError, match="device must be a string or None"):
+                core._batched_integer_guesses(
+                    img, img, short_xy, short_xy, 7, 2, short_uv, short_uv, device=bad_type  # type: ignore[arg-type]
+                )
+
+    # Explicit cupy/cuda unavailability or probe error must propagate
+    with patch.dict("sys.modules", {"cupy": None}):
+        for tok in ("cupy", "cuda"):
+            with pytest.raises(RuntimeError, match="CuPy"):
+                gpu.get_gpu_backend(tok)
+        # Meanwhile "auto" and "gpu" still fall back cleanly
+        for tok in ("auto", "gpu"):
+            info = gpu.get_gpu_backend(tok)
+            assert info.backend in {"opencl", "cpu"}
+
+    # Unexpected probe RuntimeError must propagate even in "auto" mode
+    fake_cupy_broken = SimpleNamespace(
+        cuda=SimpleNamespace(
+            runtime=SimpleNamespace(
+                getDeviceCount=lambda: (_ for _ in ()).throw(RuntimeError("unexpected probe failure")),
+                CUDARuntimeError=type("FakeCUDARuntimeError", (RuntimeError,), {}),
+            )
+        )
+    )
+    with patch.dict("sys.modules", {"cupy": fake_cupy_broken}):
+        with pytest.raises(RuntimeError, match="unexpected probe failure"):
+            gpu.get_gpu_backend("auto")
+        with pytest.raises(RuntimeError, match="unexpected probe failure"):
+            gpu.get_gpu_backend("cupy")
+
+    # Explicit opencl unavailability must propagate
+    with patch.dict("sys.modules", {"pyopencl": None}):
+        with pytest.raises(RuntimeError, match="OpenCL"):
+            gpu.get_gpu_backend("opencl")
+
+    # Explicit non-OOM kernel error propagates, whereas OOM falls back to CPU
+    class _FakeCUDART(Exception):
+        pass
+
+    class _FakeOOM(MemoryError):
+        pass
+
+    def _make_fake_cupy(kernel_exc):
+        return SimpleNamespace(
+            asarray=lambda x: np.asarray(x),
+            empty=lambda shape, dtype=None: np.empty(shape, dtype=dtype),
+            asnumpy=lambda x: np.asarray(x),
+            float32=np.float32,
+            float64=np.float64,
+            int32=np.int32,
+            get_default_memory_pool=lambda: SimpleNamespace(free_all_blocks=lambda: None),
+            cuda=SimpleNamespace(
+                memory=SimpleNamespace(OutOfMemoryError=_FakeOOM),
+                runtime=SimpleNamespace(
+                    CUDARuntimeError=_FakeCUDART,
+                    getDeviceCount=lambda: 1,
+                    getDevice=lambda: 0,
+                    getDeviceProperties=lambda _i: {"name": b"FakeRTX", "multiProcessorCount": 10, "integrated": 0},
+                    memGetInfo=lambda: (8 * 1024**3, 16 * 1024**3),
+                ),
+            ),
+            RawModule=lambda **_kw: SimpleNamespace(
+                get_function=lambda _n: (lambda *_a, **_k: (_ for _ in ()).throw(kernel_exc))
+            ),
+        )
+
+    rng = np.random.default_rng(7)
+    s_img = rng.normal(100.0, 20.0, size=(32, 32))
+    t_img = s_img[8:16, 8:16].copy()
+
+    monkeypatch.setattr(gpu, "_CUPY_CACHE", {})
+    with patch.dict("sys.modules", {"cupy": _make_fake_cupy(_FakeCUDART("driver failure"))}):
+        with pytest.raises(_FakeCUDART):
+            gpu.gpu_match_template_2d(s_img, t_img, device="cupy")
+        assert gpu.gpu_match_template_2d(s_img, t_img, device="auto") is None
+
+    monkeypatch.setattr(gpu, "_CUPY_CACHE", {})
+    with patch.dict("sys.modules", {"cupy": _make_fake_cupy(_FakeOOM("out of memory"))}):
+        assert gpu.gpu_match_template_2d(s_img, t_img, device="cupy") is None
+
+    monkeypatch.setattr(gpu, "_CUPY_CACHE", {})
+    with patch.dict("sys.modules", {"cupy": _make_fake_cupy(RuntimeError("unexpected kernel bug"))}):
+        with pytest.raises(RuntimeError, match="unexpected kernel bug"):
+            gpu.gpu_match_template_2d(s_img, t_img, device="auto")
+    monkeypatch.setattr(gpu, "_CUPY_CACHE", {})
+
+
+@pytest.mark.skipif(not CV2_AVAILABLE, reason="opencv-python not installed in this interpreter")
+def test_e2e_dic_benchmark_smoke():
+    from benchmarks import bench_dic_e2e
+
+    report = bench_dic_e2e.run_e2e_benchmark(
+        devices=("auto", "cpu"),
+        repeats=1,
+        size=160,
+        subset_size=21,
+        step=24,
+        warmup=0,
+    )
+    assert report["workload"]["poi_count"] > 0
+    assert report["results"]["cpu"]["available"] is True
+    auto_rec = report["results"]["auto"]
+    assert auto_rec["available"] is True
+    assert auto_rec["parity_vs_cpu"]["valid_mismatch_count"] == 0
+    assert auto_rec["parity_vs_cpu"]["max_abs_err_u_px"] < 1e-4

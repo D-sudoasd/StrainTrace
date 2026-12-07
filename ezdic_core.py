@@ -1751,6 +1751,8 @@ def _match_template_candidate_diagnostic(
     peak_ratio_min=None,
     device=None,
 ):
+    if device is not None:
+        resolve_device_preference(device)
     if peak_margin_min is None:
         peak_margin_min = DEFAULT_PEAK_MARGIN_MIN
     if peak_ratio_min is None:
@@ -2650,6 +2652,8 @@ def _resolve_specimen_mask(reference, roi, settings):
 
 def _displacement_outliers(X, Y, U, V, threshold_px=1.0, *, device=None):
     """Leave-one-out local quadratic prediction; never replace a measurement."""
+    if device is not None:
+        resolve_device_preference(device)
     rejected = np.zeros(U.shape, dtype=bool)
     if not threshold_px:
         return rejected
@@ -3007,6 +3011,8 @@ def _batched_integer_guesses(
     device=None,
 ):
     """Compute batched POI integer ZNCC guesses on GPU when unpatched."""
+    if device is not None:
+        resolve_device_preference(device)
     if _ezdic_gpu is None or not _is_canonical_integer_guess() or len(xs) < 4:
         return None
     gpu_out = _ezdic_gpu.batched_integer_cc_guess_gpu(
@@ -3443,6 +3449,8 @@ def compute_strain_fields(
     linear-fit bias near specimen boundaries. Tukey IRLS limits the influence
     of isolated mismatches; local connectivity prevents fits across gaps.
     """
+    if device is not None:
+        resolve_device_preference(device)
     X = np.asarray(X, dtype=np.float64)
     Y = np.asarray(Y, dtype=np.float64)
     U = np.asarray(U, dtype=np.float64).copy()
@@ -4022,6 +4030,8 @@ def _run_2d_dic_multiscale(
     _global_initial_transform=None,
 ):
     """Recover large translations coarse-to-fine, then run the canonical fine solver."""
+    if device is not None:
+        resolve_device_preference(device)
     reference = _as_float_image(reference)
     deformed = _as_float_image(deformed)
     if reference.shape != deformed.shape:
@@ -4423,6 +4433,8 @@ def run_2d_dic(
     degraded-texture cases still admit new false matches. Desktop/CLI/Agent
     workflows do not select this research-only option.
     """
+    if device is not None:
+        resolve_device_preference(device)
     requested_subset_size = int(subset_size)
     requested_strain_window = int(strain_window)
     min_correlation_valid_fraction = _fraction_threshold(

@@ -59,8 +59,11 @@ class Lines:
         if unreadable:
             self.status.read = lambda: None
         node_map = SimpleNamespace(GetNode=self.table.get, get_node=self.table.get)
-        readable = lambda node: node is not None
-        writable = lambda node: bool(node and node.write)
+        def readable(node):
+            return node is not None
+
+        def writable(node):
+            return bool(node and node.write)
         self.api = (GenApi(node_map, pylon_api=SimpleNamespace(IsReadable=readable, IsWritable=writable)) if pylon else
                     GenApi(node_map, genicam_api=SimpleNamespace(is_readable=readable, is_writable=writable)))
 
