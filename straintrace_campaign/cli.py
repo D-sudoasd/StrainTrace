@@ -60,6 +60,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("root_alias")
     scan.add_argument("--adapter", default="generic", choices=("generic", "desy", "desy_delun", "desy_camera"))
     scan.add_argument("--pattern")
+    scan.add_argument("--fio-counter-column", help="DESY only: FIO column holding exact CBF counters")
+    scan.add_argument("--fio-timestamp-column", help="DESY time column (default: timestamp)")
     scan.add_argument("--exclude", action="append", default=[])
 
     imported = commands.add_parser("import-keystone", help="import an accepted Keystone package")
@@ -144,6 +146,23 @@ def _install_cancel_handler(cancel: threading.Event) -> tuple[Any, Any]:
         return previous, None
 
 
+def _scan_pattern(args: argparse.Namespace) -> str | dict[str, str] | None:
+    """Preserve plain glob scans unless the operator explicitly selects a FIO counter."""
+    if args.fio_counter_column is None and args.fio_timestamp_column is None:
+        return args.pattern
+    counter = (args.fio_counter_column or "").strip()
+    clock = "timestamp" if args.fio_timestamp_column is None else args.fio_timestamp_column.strip()
+    if args.adapter == "generic" or not counter or not clock or counter == clock:
+        raise CampaignError(
+            "ADAPTER_FIO_COLUMNS_INVALID",
+            "Select a DESY adapter, a native --fio-counter-column and a distinct --fio-timestamp-column.",
+        )
+    options = {"fio_counter_column": counter, "fio_timestamp_column": clock}
+    if args.pattern is not None:
+        options["image_pattern"] = args.pattern
+    return options
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     command = args.command
     if command == "init":
@@ -156,7 +175,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         _emit({"event": "project_created", "project_id": result["project_id"], "path": str(args.project.resolve())})
         return EXIT_OK
     if command == "scan":
-        result = workflow.scan(args.project, args.root_alias, args.adapter, args.pattern, args.exclude)
+        result = workflow.scan(args.project, args.root_alias, args.adapter, _scan_pattern(args), args.exclude)
         _emit({"event": "scan_complete", "added_count": len(result), "acquisitions": result})
         return EXIT_OK
     if command == "import-keystone":

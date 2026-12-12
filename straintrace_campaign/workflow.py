@@ -216,11 +216,36 @@ def _normalize_discovered(
     return validate_acquisition(acq)
 
 
+def _refresh_desy_clock_metadata(current: dict[str, Any], discovered: dict[str, Any]) -> bool:
+    """Refresh only discovery-owned evidence, including diagnostics with unchanged frame values."""
+    if current["source_kind"] != "desy_camera_cbf" or discovered["source_kind"] != "desy_camera_cbf":
+        return False
+    old, new = current["metadata"], discovered["metadata"]
+    changed = False
+    for key in (
+        "scan_id", "scan_id_namespace", "scan_id_is_global_fio", "scan_id_candidate",
+        "scan_id_candidate_namespace", "fio_association_status", "fio_source_path",
+        "fio_clock_mapping", "frame_metadata_source", "measurement_map_source",
+    ):
+        if key not in new:
+            if key in old:
+                del old[key]
+                changed = True
+        elif key not in old or old[key] != new[key]:
+            old[key] = _clone(new[key])
+            changed = True
+    issues = new.get("adapter_source_fields", {}).get("discovery_issues", [])
+    if old.get("adapter_source_fields", {}).get("discovery_issues", []) != issues:
+        old.setdefault("adapter_source_fields", {})["discovery_issues"] = _clone(issues)
+        changed = True
+    return changed
+
+
 def scan(
     path: str | os.PathLike[str],
     root_alias: str,
     adapter: str = "generic",
-    pattern: str | None = None,
+    pattern: str | dict[str, Any] | None = None,
     exclude: tuple[str, ...] | list[str] = (),
 ) -> list[dict[str, Any]]:
     """Discover acquisitions beneath a configured root and add new identities."""
@@ -374,7 +399,8 @@ def scan(
                 image_inventory_changed = _frame_inventory_hash(current["image_frames"]) != _frame_inventory_hash(acq["image_frames"])
                 image_changed = _image_identity_hash(current["image_frames"]) != _image_identity_hash(acq["image_frames"])
                 measurement_changed = _frame_inventory_hash(current["measurement_frames"]) != _frame_inventory_hash(acq["measurement_frames"])
-                if image_inventory_changed or measurement_changed:
+                clock_metadata_changed = _refresh_desy_clock_metadata(current, acq)
+                if image_inventory_changed or measurement_changed or clock_metadata_changed:
                     if image_inventory_changed:
                         if image_changed and current.get("roi") is not None:
                             current.setdefault("metadata", {}).setdefault("stale_roi_proposals", []).append(_clone(current["roi"]))
@@ -395,6 +421,7 @@ def scan(
                         "image_frames_changed": image_changed,
                         "image_frame_metadata_changed": image_inventory_changed and not image_changed,
                         "measurement_frames_changed": measurement_changed,
+                        **({"desy_clock_metadata_changed": True} if clock_metadata_changed else {}),
                         "observed_at_utc": _now_utc(),
                     }
                     validate_acquisition(current)

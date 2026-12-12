@@ -12,6 +12,7 @@ import csv
 import datetime as dt
 import math
 import os
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -45,13 +46,26 @@ def finite_number(value: Any) -> float | None:
 
 
 def strict_integer(value: Any) -> int | None:
-    result = finite_number(value)
-    if result is None:
+    """Parse a discrete identity without rounding a neighbouring frame into it."""
+    if value is None or isinstance(value, bool):
         return None
-    rounded = round(result)
-    if abs(result - rounded) > 1e-8:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() and abs(value) <= 2**53 else None
+    text = str(value).strip()
+    if not text or "_" in text:
         return None
-    return int(rounded)
+    if len(text) <= 309 and text.isdecimal():
+        return int(text)
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    # Bound exponent expansion for corrupt tokens such as 1e999999999.
+    if not number.is_finite() or number.adjusted() > 308 or number != number.to_integral_value():
+        return None
+    return int(number)
 
 
 def parse_bool(value: Any, default: bool = False) -> bool:

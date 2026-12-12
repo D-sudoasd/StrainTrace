@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
+from .._time_io import strict_integer
 from ..storage import sha256_file as _sha256
 
 
@@ -128,17 +129,11 @@ def _parse_string_cell(value: str | None) -> str | None:
     return text
 
 
-def _parse_scan_id_cell(value: str | None) -> int | str | None:
+def _parse_identity_cell(value: str | None) -> int | str | None:
+    """Keep text for labelled scans and reject non-integral numeric frame IDs downstream."""
     text = _parse_string_cell(value)
-    if text is None:
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return text
-    if math.isfinite(number) and number.is_integer():
-        return int(number)
-    return text
+    number = strict_integer(text)
+    return text if number is None else number
 
 
 def _parse_nonneg_int(value: Any) -> int:
@@ -214,6 +209,10 @@ def read_explicit_frame_mapping(
     with path.open("r", encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         fieldnames = reader.fieldnames or []
+        # DictReader would silently retain only the last value of a repeated key.
+        repeated = sorted(name for name in set(mapping.values()) if fieldnames.count(name) > 1)
+        if repeated:
+            return [], [{"code": "MAPPING_DUPLICATE_HEADERS", "columns": repeated}]
         for source_row, raw in enumerate(reader, start=2):
             converted: dict[str, Any] = {}
             for key, header in mapping.items():
@@ -221,8 +220,8 @@ def read_explicit_frame_mapping(
                     continue
                 if key in _STRING_META_FIELDS:
                     converted[key] = _parse_string_cell(raw.get(header))
-                elif key == "scan_id":
-                    converted[key] = _parse_scan_id_cell(raw.get(header))
+                elif key in {"frame", "native_cbf_frame", "native_dic_frame", "native_frame", "scan_id"}:
+                    converted[key] = _parse_identity_cell(raw.get(header))
                 else:
                     converted[key] = _parse_cell(raw.get(header))
             # Keep noncanonical source columns losslessly for later provenance.
@@ -230,16 +229,10 @@ def read_explicit_frame_mapping(
                 if header not in mapping.values():
                     converted.setdefault(header, _parse_cell(raw.get(header)))
             raw_frame = converted.get("frame")
-            if raw_frame is None or isinstance(raw_frame, bool):
+            if type(raw_frame) is not int:
                 issues.append({"code": "MAPPING_FRAME_ID_MISSING", "source_row": source_row})
                 continue
-            try:
-                frame = int(raw_frame)
-                if isinstance(raw_frame, float) and (not math.isfinite(raw_frame) or raw_frame != frame):
-                    raise ValueError("frame is not an integer")
-            except (TypeError, ValueError):
-                issues.append({"code": "MAPPING_FRAME_ID_MISSING", "source_row": source_row})
-                continue
+            frame = raw_frame
             if frame < 0:
                 issues.append({"code": "MAPPING_FRAME_ID_INVALID", "source_row": source_row, "frame": frame})
                 continue
@@ -358,8 +351,8 @@ def _read_frame_metadata(path: Path, columns: dict[str, str] | None = None) -> t
                     continue
                 if key in _STRING_META_FIELDS:
                     row[key] = _parse_string_cell(raw.get(header))
-                elif key == "scan_id":
-                    row[key] = _parse_scan_id_cell(raw.get(header))
+                elif key in {"frame", "native_cbf_frame", "native_dic_frame", "native_frame", "scan_id"}:
+                    row[key] = _parse_identity_cell(raw.get(header))
                 else:
                     row[key] = _parse_cell(raw.get(header))
             for header in fields:

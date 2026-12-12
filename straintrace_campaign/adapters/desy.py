@@ -28,7 +28,6 @@ from .generic import _is_excluded, _parse_cell, discover as generic_discover, re
 _FIO_COLUMN = re.compile(r"\s*Col\s+(\d+)\s+(\S+)(?:\s+\S+)?", re.IGNORECASE)
 _FIO_SCAN = re.compile(r"(?:^|[/\\])eh3scan_(\d+)\.fio$", re.IGNORECASE)
 _FIO_FOLDER = re.compile(r"^fio[_-]?(\d+)$", re.IGNORECASE)
-_FIO_TOKEN = re.compile(r"<no-data>|None|[^\s]+", re.IGNORECASE)
 _MISSING = {"", "nan", "none", "na", "n/a", "null", "<no-data>"}
 
 
@@ -39,6 +38,10 @@ def parse_fio_text(text: str, source_path: str = "<memory>") -> dict[str, Any]:
     detector counters and timestamps remain separate columns; no counter or
     time interval is inferred here.
     """
+    return _parse_fio(text, source_path, counter_column=None)
+
+
+def _parse_fio(text: str, source_path: str, *, counter_column: str | None) -> dict[str, Any]:
     lines = str(text).splitlines()
     data_markers = [index for index, line in enumerate(lines) if line.strip() == "%d"]
     scan_match = _FIO_SCAN.search(str(source_path).replace("\\", "/"))
@@ -78,13 +81,16 @@ def parse_fio_text(text: str, source_path: str = "<memory>") -> dict[str, Any]:
     seen_names: dict[str, int] = {}
     if len(set(names)) != len(names):
         issues.append({"code": "FIO_DUPLICATE_COLUMN_NAMES", "column_names": names})
+    reserved = set(names) | {"source_line"}
+    if "source_line" in names:
+        issues.append({"code": "FIO_RESERVED_COLUMN_NAME", "column": "source_line"})
     for col_id, name in columns:
         seen_names[name] = seen_names.get(name, 0) + 1
-        if seen_names[name] == 1:
+        if seen_names[name] == 1 and name != "source_line":
             output_names.append(name)
         else:
             candidate = f"{name}__col{col_id}"
-            while candidate in output_names:
+            while candidate in reserved or candidate in output_names:
                 candidate = f"{candidate}_{seen_names[name]}"
             output_names.append(candidate)
 
@@ -92,7 +98,7 @@ def parse_fio_text(text: str, source_path: str = "<memory>") -> dict[str, Any]:
     for line_index, line in enumerate(lines[cursor:], start=cursor + 1):
         if not line.strip() or line.lstrip().startswith(("!", "#")):
             continue
-        tokens = _FIO_TOKEN.findall(line)
+        tokens = line.split()
         if len(tokens) != len(columns):
             issues.append({"code": "FIO_DATA_COLUMN_COUNT", "line": line_index,
                            "expected": len(columns), "found": len(tokens)})
@@ -102,7 +108,16 @@ def parse_fio_text(text: str, source_path: str = "<memory>") -> dict[str, Any]:
             if token.casefold() in _MISSING:
                 row[name] = None
                 continue
-            value = _number(token)
+            if name == counter_column:
+                # Read the token before any binary64 conversion, including "123.0".
+                counter = _integer(token)
+                if counter is None or counter < 0:
+                    issues.append({"code": "FIO_NATIVE_COUNTER_INVALID", "line": line_index,
+                                   "column": name, "value": token})
+                    counter = None
+                row[name] = counter
+                continue
+            value = _integer(token) if token.isdecimal() else _number(token)
             if value is not None:
                 row[name] = value
                 continue
@@ -344,61 +359,80 @@ def _attach_explicit_fio_clock(
     counter_column: str,
     timestamp_column: str,
 ) -> None:
-    """Attach FIO times by a caller-selected native counter column."""
-    parsed = parse_fio_text(fio_path.read_text(encoding="utf-8-sig", errors="replace"), str(fio_path))
-    acquisition["discovery_issues"].extend(
-        {**issue, "source": str(fio_path.resolve())} for issue in parsed["issues"]
-    )
-    if counter_column not in parsed["columns"] or timestamp_column not in parsed["columns"]:
-        acquisition["discovery_issues"].append({
-            "code": "FIO_CLOCK_COLUMNS_MISSING",
-            "source": str(fio_path.resolve()),
-            "counter_column": counter_column,
-            "timestamp_column": timestamp_column,
-            "available_columns": parsed["columns"],
-        })
+    """Fill missing clock values only for an unambiguous native-counter match."""
+    path = str(fio_path.resolve())
+    parsed = _parse_fio(fio_path.read_text(encoding="utf-8-sig", errors="replace"), path,
+                        counter_column=counter_column)
+    issues = acquisition["discovery_issues"]
+    issues.extend({**issue, "source": path} for issue in parsed["issues"])
+    columns = {"counter_column": counter_column, "timestamp_column": timestamp_column}
+    if not set(columns.values()).issubset(parsed["columns"]):
+        issues.append({"code": "FIO_CLOCK_COLUMNS_MISSING", "source": path,
+                       "available_columns": parsed["columns"], **columns})
         return
+    ambiguous = counter_column == timestamp_column
+    for issue in parsed["issues"]:
+        if issue["code"] == "FIO_COLUMN_NUMBER_SEQUENCE":
+            ambiguous = True
+        if issue["code"] == "FIO_DUPLICATE_COLUMN_NAMES":
+            ambiguous |= any(issue["column_names"].count(name) > 1 for name in columns.values())
+    if ambiguous:
+        issues.append({"code": "FIO_CLOCK_COLUMNS_AMBIGUOUS", "source": path, **columns})
+        return
+
     counters: dict[int, list[dict[str, Any]]] = {}
-    clock_id = f"desy.fio.{scan_id if scan_id is not None else fio_path.stem}.{timestamp_column}"
     for row in parsed["rows"]:
-        counter = _integer(row.get(counter_column))
-        if counter is None:
-            continue
-        time = parse_time_value(row.get(timestamp_column))
-        counters.setdefault(counter, []).append({
-            **time,
-            "fio_source_line": row["source_line"],
-            "clock_id": clock_id,
-            "timestamp_source": "FIO_LOG",
-            "counter_column": counter_column,
-            "counter_namespace": counter_column,
-        })
-    duplicates = {counter: rows for counter, rows in counters.items() if len(rows) > 1}
-    for counter, rows in duplicates.items():
-        acquisition["discovery_issues"].append({
-            "code": "FIO_DUPLICATE_NATIVE_COUNTER",
-            "source": str(fio_path.resolve()),
-            "counter_column": counter_column,
-            "native_counter": counter,
-            "source_lines": [row["fio_source_line"] for row in rows],
-        })
+        counter = row[counter_column]
+        if counter is not None:
+            counters.setdefault(counter, []).append(row)
+    for counter, rows in counters.items():
+        if len(rows) > 1:
+            issues.append({
+                "code": "FIO_DUPLICATE_NATIVE_COUNTER", "source": path,
+                "counter_column": counter_column, "native_counter": counter,
+                "source_lines": [row["source_line"] for row in rows],
+            })
+
+    invalid_mappings = {item["source_row"] for item in issues if item["code"] == "MAPPING_SCAN_ID_FLAG_INVALID"}
+    invalid_images = {item["source_row"] for item in issues if item["code"] == "FRAME_METADATA_SCAN_ID_FLAG_INVALID"}
     mapped = 0
+    clock_id = f"desy.fio.{scan_id if scan_id is not None else fio_path.stem}.{timestamp_column}"
     for frame in acquisition.get("measurement_frames", []):
         native = _integer(frame.get("native_cbf_frame"))
         candidates = counters.get(native, []) if native is not None else []
         if len(candidates) != 1:
             continue
         source = candidates[0]
-        for field in ("timestamp_unix_s", "time_s", "clock_id", "timestamp_source", "timestamp_status", "timestamp_timezone"):
-            frame[field] = source.get(field)
-        frame["timestamp_basis_namespace"] = source["counter_namespace"]
-        frame["timestamp_source_line"] = source["fio_source_line"]
+        context = {"source": path, "frame": frame["frame"], "native_counter": native,
+                   "source_line": source["source_line"]}
+        if (frame.get("source_mapping_row") in invalid_mappings
+                or frame.get("frame_metadata_source_row") in invalid_images):
+            issues.append({"code": "FIO_SCAN_SCOPE_INVALID", **context})
+            continue
+        global_scan = frame.get("scan_id_is_global_fio") or frame.get("scan_id_namespace") == "global_fio_scan_id"
+        if global_scan and (scan_id is None or _integer(frame.get("scan_id")) != scan_id):
+            issues.append({"code": "FIO_SCAN_IDENTITY_CONFLICT", "scan_id": frame.get("scan_id"),
+                           "fio_scan_id": scan_id, **context})
+            continue
+        clock = parse_time_value(source[timestamp_column])
+        if clock["timestamp_unix_s"] is None and clock["time_s"] is None:
+            issues.append({"code": "FIO_CLOCK_VALUE_INVALID", "status": clock["timestamp_status"], **context})
+            continue
+        if frame.get("timestamp_unix_s") is not None or frame.get("time_s") is not None:
+            # The measurement map or image metadata retains its original source and clock.
+            if (any(frame.get(key) != clock[key] for key in ("timestamp_unix_s", "time_s"))
+                    or (clock["time_s"] is not None and frame.get("clock_id") != clock_id)):
+                issues.append({"code": "FIO_CLOCK_CONFLICT", "fio_clock_id": clock_id,
+                               "fio_timestamp_unix_s": clock["timestamp_unix_s"],
+                               "fio_time_s": clock["time_s"], **context})
+            continue
+        frame.update(clock, clock_id=clock_id, timestamp_source="FIO_LOG",
+                     timestamp_basis_namespace=counter_column, timestamp_source_line=source["source_line"])
         mapped += 1
     acquisition["metadata"]["fio_clock_mapping"] = {
         "status": "COUNTER_MATCHED" if mapped else "NO_COUNTER_MATCH",
-        "source_path": str(fio_path.resolve()),
-        "counter_column": counter_column,
-        "timestamp_column": timestamp_column,
+        "source_path": path,
+        **columns,
         "counter_namespace": counter_column,
         "clock_id": clock_id,
         "matched_measurement_frames": mapped,
@@ -554,7 +588,13 @@ def discover(
                     "scan_id_namespace": "global_fio_scan_id" if has_fio_scan else None,
                     "counter_namespace": "camera_cbf_filename_counter",
                 }
+                if frame.get("scan_id") is not None:
+                    # A directory's FIO label cannot overwrite per-image scan evidence.
+                    entry["scan_id"] = frame["scan_id"]
+                    entry["scan_id_is_global_fio"] = frame.get("scan_id_is_global_fio") is True
+                    entry["scan_id_namespace"] = frame.get("scan_id_namespace")
                 for field in (
+                    "frame_metadata_source_row",
                     "timestamp_unix_s",
                     "estimated_timestamp_unix_s",
                     "time_s",

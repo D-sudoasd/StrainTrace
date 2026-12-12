@@ -22,6 +22,16 @@ StrainTrace 的“批次项目”把采集身份、试样取点、图像分析�
 
 通用适配器读取 TIFF 等图像及显式的 `frame_metadata.csv`／`measurement_frames.csv`；DESY 适配器另解析 Delun／相机目录、CBF 头和 FIO 日志。没有证据支持的跨源映射保持缺失。载荷时间列和单位由对齐参数明确指定，不能根据文件行数推断时间。
 
+在 DESY 相机 CBF 目录中，只有指定了 `fio_counter_column` 才按原生计数器关联同目录唯一的 FIO。时间列由 `fio_timestamp_column` 指定，默认为 `timestamp`。两列必须不同，列号连续且所选列名无歧义。重名列可按解析后唯一的列名选取，如 `Varex_1__col2`。已标为全局的扫描号必须与 FIO 文件名一致。计数器重复、非整数、时间缺失或缺少时区的日期均不能赋时。已有实测时间与来源原样保留，冲突记在 `discovery_issues`。相对秒数保留自己的时钟域。
+
+命令行示例假定项目已登记根目录别名 `raw`，并已从该批 FIO 表头确认两列。
+
+```powershell
+straintrace campaign scan .\campaign raw --adapter desy --pattern "**/*.cbf" --fio-counter-column Varex_1 --fio-timestamp-column timestamp
+```
+
+同一批次复扫时请再次传入核对过的列名。只有列名明确时才会从 FIO 补时间。用 `metadata.fio_clock_mapping.matched_measurement_frames` 查看实际补时帧数，解析或配对问题保存在 `metadata.adapter_source_fields.discovery_issues`。复扫会刷新当前日志的诊断信息。若测量帧时间改变，已有对齐记录按原流程归档。
+
 本轮失败经验形成以下检查顺序：
 
 | 现象 | 首先核对 | 保留的处理结果 |
