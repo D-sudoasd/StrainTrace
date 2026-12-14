@@ -6584,7 +6584,8 @@ class CaptureWorkbench:
 
     def _update_controls(self, preview_states):
         def enable(widget, available):
-            widget.state(["!disabled" if available else "disabled"])
+            if bool(available) == widget.instate(["disabled"]):
+                widget.state(["!disabled" if available else "disabled"])
 
         busy = self._busy()
         reviewing = not busy and self._saved_panel()
@@ -6677,8 +6678,12 @@ class CaptureWorkbench:
         elif self.pause_button.winfo_manager():
             self.pause_button.grid_remove()
         enable(self.marker_button, not self._marker_block())
-        self.preview_button.configure(text="断开预览" if self.preview else "连接并预览")
-        self.record_button.configure(text="开始模拟采集" if self._camera_kind() == "sim" else "开始采集")
+        preview_text = "断开预览" if self.preview else "连接并预览"
+        if self.preview_button.cget("text") != preview_text:
+            self.preview_button.configure(text=preview_text)
+        record_text = "开始模拟采集" if self._camera_kind() == "sim" else "开始采集"
+        if self.record_button.cget("text") != record_text:
+            self.record_button.configure(text=record_text)
         trial_images = getattr(self, "_trial_image_window", None)
         if trial_images is not None and trial_images.top.winfo_exists():
             trial_images.sync_plan_region_action()
@@ -6707,6 +6712,12 @@ class CaptureWorkbench:
                     self.run_monitor.render(status, self.active_camera)
 
     def _tick(self):
+        # Reassigning unchanged Tk variables invalidates native controls on
+        # Windows and can starve the trigger monitor while paints are queued.
+        def display(variable, text):
+            if variable.get() != text:
+                variable.set(text)
+
         while not self._jobs.empty():
             send, value = self._jobs.get_nowait()
             send(value)
@@ -6738,14 +6749,14 @@ class CaptureWorkbench:
                 self._invalidate_preflight(reason="相机连接已变化。请确认新画面并重新检查计划。")
             self._preview_revision = revision
         if self._start_stop is not None:
-            self.state.set("OPENING")
+            display(self.state, "OPENING")
         elif status:
             stage = status["state"].upper()
             if active and status["state"] in TERMINAL_STATES:
                 stage = "DRAINING"
             if status["error"] and (active or not self._run_reviewed):
                 error = status["error"]
-                self.activity.set(CAPTURE_ERROR_LABELS.get(error["code"], "采集遇到问题。悬停可查看设备或写入信息。"))
+                display(self.activity, CAPTURE_ERROR_LABELS.get(error["code"], "采集遇到问题。悬停可查看设备或写入信息。"))
             elif active and (gate := self._phase_confirmation):
                 stage, detail = {
                     "saving_previous": ("PHASE SAVING", "等待上一阶段写入台账"),
@@ -6753,10 +6764,10 @@ class CaptureWorkbench:
                     "arming": ("PHASE ARMING", "已收到确认，正在启动相机"),
                     "stopping": ("DRAINING", "本次采集正在结束"),
                 }[gate["state"]]
-                self.activity.set(f"阶段 {gate['phase']} · {detail}")
+                display(self.activity, f"阶段 {gate['phase']} · {detail}")
             elif active and finishing_phase_writes(status):
                 stage = "DRAINING"
-                self.activity.set("本阶段收图已结束，正在完成图像写入和台账登记。")
+                display(self.activity, "本阶段收图已结束，正在完成图像写入和台账登记。")
             elif active and progress:
                 phase_stage, details = phase_display(status["mode"], progress, pause=self._phase_pause)
                 if stage == "RUNNING":
@@ -6772,11 +6783,11 @@ class CaptureWorkbench:
                     phase += " · 主机选帧"
                 if csv_watch := progress.get("csv_trigger"):
                     details += f" · {csv_trigger_caption(csv_watch)}"
-                self.activity.set(f"{phase}  ·  {details}{note}")
+                display(self.activity, f"{phase}  ·  {details}{note}")
             elif not self._run_reviewed and not active:
-                self.activity.set("标定采图已结束。可查看棋盘格检查结果。" if self._board_scan else
+                display(self.activity, "标定采图已结束。可查看棋盘格检查结果。" if self._board_scan else
                                   "采集已结束。请核对已保存图像。再次采集前请选择新目录。")
-            self.state.set(stage)
+            display(self.state, stage)
             samples = status["cameras"]
             saved = sum(value["saved"] for value in samples.values())
             received = sum(value["received"] for value in samples.values())
@@ -6787,16 +6798,16 @@ class CaptureWorkbench:
                                  for row in status.get("event_phases", ()))
             need_review = losses or status["scheduled_misses"] or status["short_pre_windows"] or csv_fault or event_findings
             if not active and stage == "COMPLETED" and need_review:
-                self.state.set("CHECK DATA")
+                display(self.state, "CHECK DATA")
                 if not self._run_reviewed:
-                    self.activity.set("试验机 CSV 监看曾中断。可在时间线查看原因。" if csv_fault else
+                    display(self.activity, "试验机 CSV 监看曾中断。可在时间线查看原因。" if csv_fault else
                                       "请在采集结果中核对触发请求和收图数。" if event_findings else
                                       "请复查漏拍、设备传输或存储差异。")
             free = status["disk_free_bytes"]
             disk = "磁盘空间未知" if free is None else f"可用 {free / 2**30:.1f} GiB"
             used = status["buffered_raw_bytes"] / status["raw_buffer_limit_bytes"]
             review_notice = " · 需核对" if need_review else ""
-            self.counter.set(f"已存 {saved}／收到 {received} · 待存 {pending} 帧 · "
+            display(self.counter, f"已存 {saved}／收到 {received} · 待存 {pending} 帧 · "
                              f"字节缓冲 {used:.0%} · {status['disk_bytes_per_s'] / 2**20:.1f} MiB/s · {disk}{review_notice}")
             if not active and self.control:
                 self.control.__exit__(None, None, None)
@@ -6811,7 +6822,7 @@ class CaptureWorkbench:
                 if self._review_trial:
                     self.show_trial_report()
                 elif status["error"]:
-                    self.activity.set(f"{self.activity.get()} 在复查页打开“检查中断”可核对遗留图像。")
+                    display(self.activity, f"{self.activity.get()} 在复查页打开“检查中断”可核对遗留图像。")
         elif self.preview:
             errors = [key for key, value in preview_states.items() if value["state"] == "failed"]
             retries = [key for key, value in preview_states.items()
@@ -6831,25 +6842,27 @@ class CaptureWorkbench:
                     activity = "　".join(f"{self._view_title(key)}  {PREVIEW_STATES.get(value['state'], '等待图像')}"
                                          for key, value in preview_states.items())
                 if self.activity.get() != activity:
-                    self.activity.set(activity)
-            self.state.set("PREVIEW PART" if unresolved else "PREVIEW FAILED" if errors else
+                    display(self.activity, activity)
+            display(self.state, "PREVIEW PART" if unresolved else "PREVIEW FAILED" if errors else
                            "PREVIEW RETRY" if retries else "PREVIEW")
         elif self.experiment and self.tabs.select() == str(self.review_panel):
-            self.state.set(self._review_state or "READY")
+            display(self.state, self._review_state or "READY")
         else:
-            self.state.set("READY")
+            display(self.state, "READY")
         if (not active and self.experiment and not self.preview and self.tabs.select() == str(self.review_panel)
                 and self._review_state == "COMPLETED"
                 and (self._review_frame_error or (self._review_outcome and self._review_outcome.has_incidents)
                      or self._review_issue_count)):
-            self.state.set("CHECK DATA")
+            display(self.state, "CHECK DATA")
         stage = self.state.get()
         if status is None and self.counter.get():
-            self.counter.set("")
-        self.state_caption.set(STATE_LABELS.get(stage, "状态未知"))
+            display(self.counter, "")
+        display(self.state_caption, STATE_LABELS.get(stage, "状态未知"))
         waiting = ("ARMED", "CHECK DATA", "BUFFERING", "TRIGGER QUEUED", "PREVIEW PART", "PREVIEW RETRY",
                    "PHASE SAVING", "PHASE WAIT", "PHASE PAUSING", "PHASE PAUSED", "PHASE RESUMING")
-        self.state_label.configure(foreground=BAD if stage in ("FAILED", "PREVIEW FAILED") else (WARN if stage in waiting else GOOD))
+        color = BAD if stage in ("FAILED", "PREVIEW FAILED") else (WARN if stage in waiting else GOOD)
+        if str(self.state_label.cget("foreground")) != color:
+            self.state_label.configure(foreground=color)
         self._trigger_phase = status["phase"] if active and progress and progress["trigger_available"] else None
         window = (progress or {}).get("event_window")
         self._trigger_window = window.get("event_number") if self._trigger_phase is not None and window else None
@@ -6867,7 +6880,7 @@ class CaptureWorkbench:
         footer = self.counter.get() or preview_note or "悬停查看说明 · F1 查看焦点 · Shift+F1 固定悬停说明"
         if active and (marker := self.marker_status.get()):
             footer = f"{marker.split('，', 1)[0].rstrip('。')} · {footer}"
-        self.footer_detail.set(footer)
+        display(self.footer_detail, footer)
         self._update_run_monitor(status, active)
         self._update_part_menu(preview_states)
         self._update_controls(preview_states)
