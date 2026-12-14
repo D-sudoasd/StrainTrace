@@ -207,9 +207,11 @@ def select_opencl_device(
             gpu_type = cl.device_type.GPU
         except tuple(
             cls for cls in (getattr(cl, "LogicError", None), getattr(cl, "RuntimeError", None)) if cls is not None
-        ):
+        ) as exc:
             if raise_on_error:
-                raise
+                # Backend discovery callers handle RuntimeError uniformly,
+                # including when the loader exists but the host has no ICD.
+                raise RuntimeError(f"Requested OpenCL platform unavailable: {exc}") from exc
             return None
     else:
         gpu_type = None

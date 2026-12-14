@@ -581,3 +581,23 @@ def test_compact_single_gauge_avoids_transfers_but_honors_explicit_devices(monke
         with core.device_context(policy):
             core.match_template_candidate_diagnostic(image, rect, template, 24)
     assert calls == ["opencl", "cupy"]
+
+
+def test_no_opencl_platform_preserves_automatic_cpu_and_explicit_error(monkeypatch):
+    """The OpenCL Python module can be present on a driverless Windows host."""
+    import sys
+
+    class DriverError(Exception):
+        pass
+
+    def missing_platform():
+        raise DriverError("clGetPlatformIDs failed: PLATFORM_NOT_FOUND_KHR")
+
+    fake = SimpleNamespace(LogicError=DriverError, get_platforms=missing_platform)
+    monkeypatch.setitem(sys.modules, "pyopencl", fake)
+    monkeypatch.setattr(gpu, "_probe_cupy", lambda **kwargs: None)
+    assert gpu.get_gpu_backend("auto").backend == "cpu"
+    with pytest.raises(RuntimeError, match="PLATFORM_NOT_FOUND_KHR") as caught:
+        gpu.get_gpu_backend("opencl")
+    assert isinstance(caught.value.__cause__, DriverError)
+    assert _available_backends("cpu", "opencl") == ["cpu"]
