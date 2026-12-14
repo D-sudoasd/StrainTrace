@@ -51,8 +51,11 @@ import sys
 import time
 from pathlib import Path
 from straintrace_capture import CaptureConfig, CaptureSession
-from straintrace_capture import storage
+from straintrace_capture import session, storage
 
+# This case needs two committed frames before the third is interrupted.
+# A slow writer can otherwise batch frames 2 and 3 in one transaction.
+session.WRITE_BATCH_FRAME_LIMIT = 1
 root, pause, cut = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 config = CaptureConfig.from_dict(json.loads(sys.argv[4]))
 publish = storage._publish_path
@@ -156,6 +159,39 @@ def _prepare_frames(writer, count):
     image = Image(np.zeros((80, 96), dtype=np.uint16), "Mono12", 12, "mono", utc, monotonic)
     return [writer.prepare_frame("sim:0", number, 2, "test", image, None, None, None, 0)
             for number in range(1, count + 1)]
+
+
+def test_recovery_restores_both_published_frames_before_batch_commit(tmp_path, monkeypatch):
+    root = tmp_path / "experiment"
+    writer = ExperimentWriter(root, capture_plan(durability="write_through"))
+
+    def interrupt_before_insert(batch):
+        assert [item.record["sequence"] for item in batch] == [2, 3]
+        raise InterruptedError("batch not yet in SQLite")
+
+    try:
+        prepared = _prepare_frames(writer, 3)
+        writer.commit_frames(prepared[:1])
+        monkeypatch.setattr(writer, "_commit_published", interrupt_before_insert)
+        with pytest.raises(InterruptedError, match="batch not yet in SQLite"):
+            writer.commit_frames(prepared[1:])
+        images = [root / item.record["path"] for item in prepared]
+        payloads = [path.read_bytes() for path in images]
+    finally:
+        writer.close()
+
+    with ExperimentReader(root) as reader:
+        first, = reader.frames()
+        assert first["sequence"] == 1
+    result = recover_experiment(root)
+    assert result["ok"] and len(result["recovery"]["recovered"]) == 2
+    with ExperimentReader(root) as reader:
+        assert reader.frames(limit=1) == [first]
+        restored = reader.frames(after=first["ordinal"])
+        assert [row.pop("ordinal") for row in restored] == [first["ordinal"] + 1, first["ordinal"] + 2]
+        assert restored == [item.record for item in prepared[1:]]
+    assert [path.read_bytes() for path in images] == payloads
+    assert recover_experiment(root)["recovery"]["recovered"] == []
 
 
 def stage_frames(root, count, *, durability="buffered"):
