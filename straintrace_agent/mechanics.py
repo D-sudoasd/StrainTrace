@@ -9,6 +9,19 @@ import numpy as np
 import pandas as pd
 
 
+class _LoadChannels(dict):
+    """One load file with validated, immutable time and measurement arrays."""
+
+    def __init__(self):
+        super().__init__()
+        self.validated = {}
+
+    def register(self, channel, keys, arrays):
+        checked = tuple(np.frombuffer(a.tobytes(), dtype=a.dtype) for a in arrays)
+        self.update(zip(keys, checked))
+        self.validated[channel] = checked
+
+
 def _load_mechanics(config: Mapping[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     loads = config.get("loads")
     if not loads:
@@ -23,7 +36,10 @@ def _load_mechanics(config: Mapping[str, Any]) -> tuple[dict[str, Any] | None, d
     raw_time = pd.to_numeric(table[loads["time_column"]], errors="coerce").to_numpy(dtype=float)
     unit_scale = {"s": 1.0, "ms": 1e-3, "min": 60.0, "h": 3600.0}[loads["time_unit"]]
     aligned_time = raw_time * unit_scale + float(loads["time_offset_s"])
-    values: dict[str, Any] = {}
+    # Filtering missing values independently must not hide duplicate timestamps.
+    clock = aligned_time[np.isfinite(aligned_time)]
+    invalid_clock = bool(np.any(clock[1:] <= clock[:-1]))
+    values = _LoadChannels()
     channel_status: dict[str, Any] = {}
 
     def channel(column: str | None, scale: float, output_time: str, output_value: str, channel_name: str) -> None:
@@ -36,17 +52,20 @@ def _load_mechanics(config: Mapping[str, Any]) -> tuple[dict[str, Any] | None, d
         raw = pd.to_numeric(table[column], errors="coerce").to_numpy(dtype=float)
         good = np.isfinite(aligned_time) & np.isfinite(raw)
         times = aligned_time[good]
-        data = raw[good] * scale
+        with np.errstate(over="ignore"):
+            data = raw[good] * scale
         source_rows = np.flatnonzero(good).astype(np.int64) + 1
         if times.size < 2:
             channel_status[channel_name] = "fewer_than_two_finite_samples"
             return
-        if np.any(np.diff(times) <= 0):
+        if invalid_clock:
             channel_status[channel_name] = "duplicate_or_nonincreasing_times"
             return
-        values[output_time] = times
-        values[output_value] = data
-        values[f"{channel_name}_source_rows"] = source_rows
+        if not np.isfinite(data).all():
+            channel_status[channel_name] = "nonfinite_after_conversion"
+            return
+        values.register(channel_name, (output_time, output_value, f"{channel_name}_source_rows"),
+                        (times, data, source_rows))
         channel_status[channel_name] = "clock_unconfirmed" if not loads.get("clock_confirmed") else "available"
 
     force_scale = {"N": 1.0, "kN": 1000.0}.get(loads.get("force_unit"), 1.0)
@@ -81,20 +100,43 @@ def _interpolate_bounded_detail(
 ) -> dict[str, Any]:
     times = np.asarray(times, dtype=float)
     values = np.asarray(values, dtype=float)
-    if not times.size or times.size != values.size:
+    if times.ndim != 1 or values.ndim != 1 or not times.size or times.size != values.size:
         return {"value": None, "alignment_kind": "channel_unavailable", "left_time_s": None, "right_time_s": None, "left_source_row": None, "right_source_row": None}
     if source_rows is None:
         source_rows = np.arange(1, len(times) + 1, dtype=np.int64)
     source_rows = np.asarray(source_rows, dtype=np.int64)
-    if source_rows.size != times.size or not np.isfinite(times).all() or not np.isfinite(values).all() or np.any(np.diff(times) <= 0):
+    if (source_rows.shape != times.shape or not np.isfinite(times).all()
+            or not np.isfinite(values).all() or np.any(times[1:] <= times[:-1])):
         return {"value": None, "alignment_kind": "channel_unavailable", "left_time_s": None, "right_time_s": None, "left_source_row": None, "right_source_row": None}
+    return _lookup_sample(time_s, times, values, max_gap_s, source_rows)
+
+
+def _channel_at(mechanics, name, value_key, time_s, max_gap_s):
+    arrays = (mechanics.get(f"{name}_time_s", []), mechanics.get(value_key, []),
+              mechanics.get(f"{name}_source_rows"))
+    if isinstance(mechanics, _LoadChannels) and name in mechanics.validated:
+        original = mechanics.validated[name]
+        if all(x is y and x.ndim == 1 for x, y in zip(arrays, original)):
+            return _lookup_sample(time_s, arrays[0], arrays[1], max_gap_s, arrays[2])
+    return _interpolate_bounded_detail(time_s, arrays[0], arrays[1], max_gap_s, arrays[2])
+
+
+def _lookup_sample(time_s, times, values, max_gap_s, source_rows):
+    if not math.isfinite(time_s) or not math.isfinite(max_gap_s) or max_gap_s < 0:
+        return {"value": None, "alignment_kind": "channel_unavailable", "left_time_s": None,
+                "right_time_s": None, "left_source_row": None, "right_source_row": None}
     index = int(np.searchsorted(times, time_s, side="left"))
     # Unit conversion/clock arithmetic can place an exact acquisition time a
     # few ulps above its recorded sample. Check both insertion neighbors before
     # applying an interpolation-gap rule; no interpolation is needed there.
     adjacent = [candidate for candidate in (index - 1, index) if 0 <= candidate < len(times)]
-    exact = min(adjacent, key=lambda candidate: abs(float(times[candidate]) - float(time_s)))
-    if math.isclose(float(times[exact]), float(time_s), rel_tol=0.0, abs_tol=1e-10):
+    matches = [i for i in adjacent if math.isclose(float(times[i]), time_s, rel_tol=0.0, abs_tol=1e-10)]
+    if len(matches) == 2 and times[index] != time_s:
+        return {"value": None, "alignment_kind": "ambiguous_time", "left_time_s": float(times[index - 1]),
+                "right_time_s": float(times[index]), "left_source_row": int(source_rows[index - 1]),
+                "right_source_row": int(source_rows[index])}
+    if matches:
+        exact = matches[-1]
         return {
             "value": float(values[exact]), "alignment_kind": "exact_sample",
             "left_time_s": float(times[exact]), "right_time_s": float(times[exact]),
@@ -153,10 +195,7 @@ def _mechanics_at(
     elif mechanics is None:
         force_detail = {"value": None, "alignment_kind": "channel_unavailable", "left_time_s": None, "right_time_s": None, "left_source_row": None, "right_source_row": None}
     else:
-        force_detail = _interpolate_bounded_detail(
-            time_s, mechanics.get("force_time_s", []), mechanics.get("force_N", []), max_gap,
-            mechanics.get("force_source_rows"),
-        )
+        force_detail = _channel_at(mechanics, "force", "force_N", time_s, max_gap)
     value = force_detail["value"]
     area = loads.get("area_mm2")
     stress = value / float(area) if value is not None and area is not None else None
@@ -168,10 +207,7 @@ def _mechanics_at(
     elif mechanics is None:
         displacement_detail = {"value": None, "alignment_kind": "channel_unavailable", "left_time_s": None, "right_time_s": None, "left_source_row": None, "right_source_row": None}
     else:
-        displacement_detail = _interpolate_bounded_detail(
-            time_s, mechanics.get("displacement_time_s", []), mechanics.get("displacement_mm", []), max_gap,
-            mechanics.get("displacement_source_rows"),
-        )
+        displacement_detail = _channel_at(mechanics, "displacement", "displacement_mm", time_s, max_gap)
     if displacement_detail["value"] is not None and displacement_reference_mm is not None:
         absolute_displacement = displacement_detail["value"]
         if absolute_displacement is not None:
@@ -351,8 +387,8 @@ def _measure_gauges(
         a_count, b_count = count_supported(a_indices), count_supported(b_indices)
         a_ok = bool(a_indices.size and a_count == a_indices.size)
         b_ok = bool(b_indices.size and b_count == b_indices.size)
-        geometry_matches = True
-        if "X" in field and "Y" in field and gauge.get("reference_grid_shape") is not None:
+        geometry_matches = gauge.get("reference_grid_shape") is None
+        if not geometry_matches and "X" in field and "Y" in field:
             X, Y = np.asarray(field["X"]), np.asarray(field["Y"])
             geometry_matches = list(X.shape) == gauge["reference_grid_shape"] and X.shape == Y.shape
             if geometry_matches:

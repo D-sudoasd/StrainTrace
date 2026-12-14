@@ -255,6 +255,15 @@ def test_reference_grid_mismatch_overlapping_endpoints_and_quality_rejection():
     assert overlapping["reference_status"] == "overlapping_endpoint_support"
 
 
+@pytest.mark.parametrize("axis", ["X", "Y"])
+def test_fixed_gauge_requires_its_reference_grid(axis):
+    field = _field([[1.04, 0], [0, 1]])
+    del field[axis]
+    row = _measure_gauges(field, _geometry([_gauge()]), quality_ok=True)[0]
+    assert row["engineering_strain"] is None
+    assert row["reasons"] == ["reference_grid_mismatch"]
+
+
 def test_projected_gauge_cannot_report_nonpositive_current_length_as_valid():
     row = _measure_gauges(_field([[-1, 0], [0, -1]]), _geometry([_gauge(axis="x")]), quality_ok=True)[0]
     assert row["status"] == "invalid_deformed_length"

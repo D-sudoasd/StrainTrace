@@ -30,7 +30,7 @@ def _speckle_sequence(image_dir: Path, *, frames=(1, 2, 4), size=112, seed=17):
 
 def _make_link_dir(link: Path, target: Path) -> None:
     if os.name == "nt":
-        res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True, check=False)
+        res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=False)
         assert res.returncode == 0, res.stdout + res.stderr
     else:
         link.symlink_to(target, target_is_directory=True)

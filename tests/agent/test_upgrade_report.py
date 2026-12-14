@@ -239,7 +239,7 @@ def test_report_rejects_registered_checkpoint_links(saved_run, tmp_path, linked_
         checkpoint_dir.rename(external)
         if os.name == "nt":
             result = subprocess.run(["cmd", "/c", "mklink", "/J", str(checkpoint_dir), str(external)],
-                                    capture_output=True, text=True, check=False)
+                                    capture_output=True, check=False)
             assert result.returncode == 0, result.stdout + result.stderr
         else:
             checkpoint_dir.symlink_to(external, target_is_directory=True)

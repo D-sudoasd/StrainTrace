@@ -2075,7 +2075,6 @@ def test_fullfield_legacy_migration_rejects_real_dic_junction_before_core(
     result = subprocess.run(
         ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
         capture_output=True,
-        text=True,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
