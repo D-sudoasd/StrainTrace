@@ -89,6 +89,12 @@ if (Test-Path -LiteralPath $AgentSourceRoot -PathType Container) {
     })
     $ModernSourceFiles += $AgentSourceFiles
 }
+$ThermalSourceRoot = Join-Path $Root "straintrace_thermal"
+if (Test-Path -LiteralPath $ThermalSourceRoot -PathType Container) {
+    $ModernSourceFiles += @(Get-ChildItem -LiteralPath $ThermalSourceRoot -Filter "*.py" -File | Sort-Object FullName | ForEach-Object {
+        $_.FullName.Substring($Root.TrimEnd([IO.Path]::DirectorySeparatorChar).Length + 1)
+    })
+}
 $CaptureSourceRoot = Join-Path $Root "straintrace_capture"
 if (Test-Path -LiteralPath $CaptureSourceRoot -PathType Container) {
     $ModernSourceFiles += @(Get-ChildItem -LiteralPath $CaptureSourceRoot -Filter "*.py" -File -Recurse | Sort-Object FullName | ForEach-Object {

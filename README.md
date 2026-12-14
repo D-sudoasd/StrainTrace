@@ -479,3 +479,8 @@ See [LICENSE.txt](LICENSE.txt). Historical ezDIC archives retain their original 
 The existing DOI is not an archive of the new MIT preparation. Legacy module names,
 source version 0.1.4 and executable identity remain for compatibility; use the Git commit
 to identify this candidate and choose a distinct final release version after review.
+
+
+## 热膨胀分析（命令行）
+
+便携版运行 `ezDIC-cli.exe thermal --help`。源码版安装 `.[thermal]` 后使用 `straintrace thermal`。按 [配置示例与复核步骤](.agents/skills/dic-thermal-expansion/references/run.md) 分别检查时间对应、测区、标距追踪及表观热膨胀系数。输出保留原始帧号、支撑记录、失跟帧和拟合区间。

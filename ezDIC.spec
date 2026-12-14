@@ -117,6 +117,10 @@ source_datas += [
     (str(path), "sources/" + str(path.parent.relative_to(PROJECT_ROOT)).replace("\\", "/"))
     for path in sorted((PROJECT_ROOT / "straintrace_agent").rglob("*.py"))
 ]
+source_datas += [
+    (str(path), "sources/straintrace_thermal")
+    for path in sorted((PROJECT_ROOT / "straintrace_thermal").glob("*.py"))
+]
 benchmark_datas = [
     # The JSON is runtime data; source copies are retained for audit hashes
     # when the package modules execute from the PyInstaller archive.
@@ -145,6 +149,9 @@ common_hiddenimports = [
     "ezdic_core",
     "ezdic_cli",
     "ezdic_benchmark",
+    "straintrace_thermal.cli",
+    "openpyxl",
+    "pypdf",
     "ezdic_gui",
     "ezdic_gui.tooltips",
     "ezdic_gui.theme",

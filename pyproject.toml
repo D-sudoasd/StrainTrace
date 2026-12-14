@@ -14,6 +14,7 @@ authors = [{name = "Delun Gong", email = "dlgong17s@imr.ac.cn"}]
 dependencies = ["opencv-python>=4.8", "numpy>=1.26", "pandas>=2", "matplotlib>=3.8", "pillow>=10", "scipy>=1.11"]
 
 [project.optional-dependencies]
+thermal = ["openpyxl>=3.1", "pypdf>=5,<8"]
 test = ["pytest>=8", "build>=1.2", "cffconvert>=2", "PyYAML>=6", "tifffile>=2025.6.11"]
 gpu = ["pyopencl>=2024.1", "cupy-cuda13x[ctk]>=13; sys_platform == 'win32'"]
 origin = ["originpro; sys_platform == 'win32'"]
@@ -37,7 +38,7 @@ Documentation = "https://github.com/D-sudoasd/StrainTrace#readme"
 
 [tool.setuptools]
 py-modules = ["ezdic_core", "ezdic_gpu", "ezdic_cli", "ezdic_benchmark", "ezdic_cli_entrypoint", "ezdic_frozen_entrypoint", "dic_virtual_extensometer_gui_v7_multi_roi_range"]
-packages = ["benchmarks", "ezdic_gui", "straintrace_data", "straintrace_campaign", "straintrace_campaign.adapters", "straintrace_agent", "straintrace_capture", "straintrace_capture.cameras"]
+packages = ["benchmarks", "ezdic_gui", "straintrace_data", "straintrace_campaign", "straintrace_campaign.adapters", "straintrace_agent", "straintrace_capture", "straintrace_capture.cameras", "straintrace_thermal"]
 package-dir = {straintrace_data = "schemas"}
 
 [tool.setuptools.package-data]
