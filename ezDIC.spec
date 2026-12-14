@@ -141,7 +141,8 @@ common_datas = (
 # These Windows wheels load DLLs relative to their own package. The same DLL
 # basename can occur in all three, so dependency scanning alone loses locations.
 common_binaries = list(industrial_binaries)
-for package in ("numpy", "pandas", "cv2_enumerate_cameras"):
+common_datas += collect_data_files("pyopencl")
+for package in ("numpy", "pandas", "cv2_enumerate_cameras", "pyopencl"):
     common_datas, common_binaries = collect_delvewheel_libs_directory(
         package, datas=common_datas, binaries=common_binaries,
     )
@@ -151,6 +152,7 @@ common_hiddenimports = [
     "ezdic_benchmark",
     "straintrace_thermal.cli",
     "openpyxl",
+    "pyopencl",
     "pypdf",
     "ezdic_gui",
     "ezdic_gui.tooltips",

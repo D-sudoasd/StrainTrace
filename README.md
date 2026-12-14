@@ -484,3 +484,6 @@ to identify this candidate and choose a distinct final release version after rev
 ## 热膨胀分析（命令行）
 
 便携版运行 `ezDIC-cli.exe thermal --help`。源码版安装 `.[thermal]` 后使用 `straintrace thermal`。按 [配置示例与复核步骤](.agents/skills/dic-thermal-expansion/references/run.md) 分别检查时间对应、测区、标距追踪及表观热膨胀系数。输出保留原始帧号、支撑记录、失跟帧和拟合区间。
+
+
+Windows 构建包含 OpenCL 运行库，需本机提供匹配的显卡驱动。自动模式下，单标距的小范围匹配优先使用主机上的 OpenCV；批量全场 DIC 仍独立选择设备。设置 STRAINTRACE_DEVICE=cpu 可做 CPU 对照。显式指定 opencl 或 cupy 时会请求对应后端，CuPy 需另装 CUDA 环境。

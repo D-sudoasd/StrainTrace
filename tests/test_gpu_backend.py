@@ -558,3 +558,26 @@ def test_e2e_dic_benchmark_smoke():
     assert auto_rec["available"] is True
     assert auto_rec["parity_vs_cpu"]["valid_mismatch_count"] == 0
     assert auto_rec["parity_vs_cpu"]["max_abs_err_u_px"] < 1e-4
+
+
+@pytest.mark.skipif(not CV2_AVAILABLE, reason="OpenCV is required")
+def test_compact_single_gauge_avoids_transfers_but_honors_explicit_devices(monkeypatch):
+    import ezdic_core as core
+
+    image = np.random.default_rng(43).integers(0, 255, size=(100, 100), dtype=np.uint8)
+    template = image[25:66, 25:66].astype(np.float32)
+    rect = (25, 25, 41, 41)
+    calls = []
+
+    def observe(*args, device=None):
+        calls.append(gpu.resolve_device_preference(device))
+        return None
+
+    monkeypatch.setattr(gpu, "gpu_match_template_2d", observe)
+    for policy in ("auto", "cpu"):
+        core.match_template_candidate(image, rect, template, 24, device=policy)
+    assert not calls
+    for policy in ("opencl", "cupy"):
+        with core.device_context(policy):
+            core.match_template_candidate_diagnostic(image, rect, template, 24)
+    assert calls == ["opencl", "cupy"]

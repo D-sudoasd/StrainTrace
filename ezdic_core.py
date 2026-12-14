@@ -1751,8 +1751,7 @@ def _match_template_candidate_diagnostic(
     peak_ratio_min=None,
     device=None,
 ):
-    if device is not None:
-        resolve_device_preference(device)
+    preference = resolve_device_preference(device)
     if peak_margin_min is None:
         peak_margin_min = DEFAULT_PEAK_MARGIN_MIN
     if peak_ratio_min is None:
@@ -1784,7 +1783,11 @@ def _match_template_candidate_diagnostic(
         return _empty_template_match_result(last_rect, "ZERO_VARIANCE")
 
     corr = None
-    if _ezdic_gpu is not None and (device is not None or (search_img.size * template.size) >= 250_000):
+    # A single ROI already lives on the host. For compact searches, OpenCV
+    # avoids transfers and kernel setup. The batched full-field path is separate.
+    compact = max(search_img.shape) <= 280 and max(template.shape) <= 151
+    explicit = preference in {"cupy", "opencl"}
+    if _ezdic_gpu is not None and (explicit or (preference == "auto" and not compact)):
         corr = _ezdic_gpu.gpu_match_template_2d(search_img, template, device=device)
     if corr is None:
         corr = cv2.matchTemplate(search_img, template, cv2.TM_CCOEFF_NORMED)
